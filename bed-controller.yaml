@@ -34,7 +34,8 @@ esphome:
   friendly_name: ${friendly_name}
 
 esp32:
-  board: ${board}
+  board: esp32dev
+  variant: esp32
   framework:
     type: esp-idf
 

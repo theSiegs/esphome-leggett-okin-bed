@@ -23,6 +23,12 @@ static constexpr uint16_t REVISION_SELECTOR_UUID16 = 0x1721;
 std::vector<LeggettBed *> LeggettBed::registry_;  // NOLINT
 
 static const char *const MOTOR_NAMES[MOTOR_COUNT] = {"head", "feet", "pillow", "lumbar"};
+static const char *const MASSAGE_NAMES[MASSAGE_COUNT] = {"toggle",  "head_up",   "head_down",
+                                                          "foot_up", "foot_down", "mode"};
+static constexpr uint32_t MASSAGE_KEYS[MASSAGE_COUNT] = {
+    KEY_MASSAGE_TOGGLE, KEY_MASSAGE_HEAD_UP, KEY_MASSAGE_HEAD_DOWN,
+    KEY_MASSAGE_FOOT_UP, KEY_MASSAGE_FOOT_DOWN, KEY_MASSAGE_MODE,
+};
 static constexpr uint32_t MOTOR_KEYS[MOTOR_COUNT][2] = {
     // {down, up}
     {KEY_HEAD_DOWN, KEY_HEAD_UP},
@@ -97,6 +103,13 @@ void LeggettBed::loop() {
     ESP_LOGW(TAG, "[bed %u] %" PRIu32 " frame write(s) could not be queued", this->bed_number_, errs);
 
   uint32_t now = millis();
+  if (this->light_pending_ >= 0 && int32_t(now - this->light_pending_until_) > 0) {
+    // As the integration: an unconfirmed toggle leaves the state unknown.
+    ESP_LOGW(TAG, "[bed %u] The base did not confirm the light %s; light state unknown", this->bed_number_,
+             this->light_pending_ ? "on" : "off");
+    this->light_pending_ = -1;
+    this->light_state_ = -1;
+  }
   if (now - this->last_bond_check_ > 5000) {
     this->last_bond_check_ = now;
 #ifdef USE_BINARY_SENSOR
@@ -126,6 +139,27 @@ bool LeggettBed::parse_motor(const std::string &name, Motor *out) {
   for (uint8_t i = 0; i < MOTOR_COUNT; i++) {
     if (n == MOTOR_NAMES[i]) {
       *out = static_cast<Motor>(i);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool LeggettBed::parse_massage(const std::string &name, MassageControl *out) {
+  std::string n = str_lower_case(name);
+  for (auto &c : n) {
+    if (c == ' ' || c == '-')
+      c = '_';
+  }
+  if (n == "feet_up")
+    n = "foot_up";
+  if (n == "feet_down")
+    n = "foot_down";
+  if (n == "wave" || n == "mode_step")
+    n = "mode";
+  for (uint8_t i = 0; i < MASSAGE_COUNT; i++) {
+    if (n == MASSAGE_NAMES[i]) {
+      *out = static_cast<MassageControl>(i);
       return true;
     }
   }
@@ -163,6 +197,11 @@ void LeggettBed::detect_frame_format_() {
 void LeggettBed::on_link_ready_change_() {
   bool ready = this->services_found_ && (this->encrypted_ || !this->require_encryption_);
   bool was = this->link_ready_.exchange(ready);
+  if (!ready) {
+    // A report from an earlier link says nothing about now (integration on_disconnect).
+    this->light_state_ = -1;
+    this->light_pending_ = -1;
+  }
   if (was && !ready) {
     {
       std::lock_guard<std::mutex> guard(this->lock_);
@@ -267,8 +306,13 @@ void LeggettBed::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if_t g
       break;
     }
     case ESP_GATTC_REG_FOR_NOTIFY_EVT: {
-      if (param->reg_for_notify.handle == this->status_handle_ && this->status_handle_ != 0)
+      if (param->reg_for_notify.handle == this->status_handle_ && this->status_handle_ != 0) {
         this->node_state = espbt::ClientState::ESTABLISHED;
+        // As the app and the integration: idle zero frames after subscribing.
+        // The CU170 answers with its live status (light, alarm, sleep timer).
+        if (this->link_ready_.load())
+          this->request_status_();
+      }
       break;
     }
     case ESP_GATTC_NOTIFY_EVT: {
@@ -324,10 +368,18 @@ void LeggettBed::handle_status_notify_(const uint8_t *data, uint16_t len) {
     return;
   uint32_t mask = encode_uint32(data[2], data[3], data[4], data[5]);
   ESP_LOGV(TAG, "[bed %u] Status mask 0x%08" PRIx32, this->bed_number_, mask);
-  (void) mask;
+  // A toggle's receipt carries the old state, the next notification the new one;
+  // both are processed (integration _handle_notification).
+  this->light_state_ = (mask & STATUS_LIGHT_MASK) != 0 ? 1 : 0;
+  if (this->light_pending_ == this->light_state_)
+    this->light_pending_ = -1;
 #ifdef USE_BINARY_SENSOR
   if (this->light_sensor_ != nullptr)
     this->light_sensor_->publish_state((mask & STATUS_LIGHT_MASK) != 0);
+  if (this->alarm_sensor_ != nullptr)
+    this->alarm_sensor_->publish_state((mask & STATUS_ALARM_MASK) != 0);
+  if (this->sleep_timer_sensor_ != nullptr)
+    this->sleep_timer_sensor_->publish_state((mask & STATUS_SLEEP_TIMER_MASK) != 0);
 #endif
 }
 
@@ -557,16 +609,87 @@ bool LeggettBed::store_memory(int slot) {
   return this->run_program_(p);
 }
 
-bool LeggettBed::light_toggle() {
-  if (!this->check_can_command_("light toggle"))
+bool LeggettBed::tap_(uint32_t word, const char *what) {
+  if (!this->check_can_command_(what))
     return false;
+  // Light and massage keys are held keys in the app: one write, one 100 ms
+  // interval, then the release burst (integration _tap_keycode). Exclusive like
+  // every program: held motors are dropped and released first, so a tap is
+  // never ORed with a motor key.
   Program p;
   p.kind = ProgramKind::TAP;
-  p.steps[0].word = KEY_LIGHT;
+  p.steps[0].word = word;
   p.steps[0].duration_us = TAP_HOLD_MS * 1000;
   p.step_count = 1;
   p.release_after = true;
   return this->run_program_(p);
+}
+
+bool LeggettBed::light_toggle() {
+  int8_t expected = this->light_expected_();
+  if (!this->tap_(KEY_LIGHT, "light toggle"))
+    return false;
+  if (expected >= 0) {
+    this->light_pending_ = expected ? 0 : 1;
+    this->light_pending_until_ = millis() + LIGHT_CONFIRM_MS;
+  }
+  return true;
+}
+
+bool LeggettBed::light_set(bool on) {
+  if (!this->check_can_command_("light set"))
+    return false;
+  int8_t expected = this->light_expected_();
+  if (expected < 0) {
+    ESP_LOGW(TAG, "[bed %u] Light state unknown: not switching it %s. Asked the base for its status; try again, "
+             "or use light_toggle", this->bed_number_, on ? "on" : "off");
+    this->request_status_();
+    return false;
+  }
+  if ((expected == 1) == on) {
+    ESP_LOGD(TAG, "[bed %u] Light already %s", this->bed_number_, on ? "on" : "off");
+    return true;
+  }
+  ESP_LOGI(TAG, "[bed %u] Light %s", this->bed_number_, on ? "on" : "off");
+  if (!this->tap_(KEY_LIGHT, "light set"))
+    return false;
+  this->light_pending_ = on ? 1 : 0;
+  this->light_pending_until_ = millis() + LIGHT_CONFIRM_MS;
+  return true;
+}
+
+bool LeggettBed::massage(const std::string &control) {
+  MassageControl c;
+  if (!parse_massage(control, &c)) {
+    ESP_LOGW(TAG, "[bed %u] Unknown massage control '%s' (toggle, head_up, head_down, foot_up, foot_down, mode)",
+             this->bed_number_, control.c_str());
+    return false;
+  }
+  return this->massage(c);
+}
+
+bool LeggettBed::massage(MassageControl control) {
+  if (control >= MASSAGE_COUNT)
+    return false;
+  ESP_LOGI(TAG, "[bed %u] Massage %s", this->bed_number_, MASSAGE_NAMES[control]);
+  return this->tap_(MASSAGE_KEYS[control], "massage");
+}
+
+void LeggettBed::request_status_() {
+  {
+    std::lock_guard<std::mutex> guard(this->lock_);
+    // Only when idle: any frame already on the wire draws a status receipt.
+    if (this->program_.kind != ProgramKind::NONE || this->program_pending_ || this->streaming_ ||
+        this->release_left_ > 0)
+      return;
+    for (auto &h : this->held_) {
+      if (h.key != 0)
+        return;
+    }
+    this->release_left_ = this->release_frames_;
+    this->release_next_us_ = 0;
+  }
+  this->kick_();
 }
 
 // ---------------------------------------------------------------------------

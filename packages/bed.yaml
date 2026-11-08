@@ -29,6 +29,10 @@ leggett_bed:
       name: "Bed ${n} link encrypted"
     light:
       name: "Bed ${n} under-bed light"
+    alarm:
+      name: "Bed ${n} alarm"
+    sleep_timer:
+      name: "Bed ${n} sleep timer"
     # Stop, flat, recall, store or a dropped link ended the cover-started
     # holds: freeze the estimates where they are.
     on_holds_cleared:
@@ -64,6 +68,21 @@ sensor:
     update_interval: 60s
 
 switch:
+  # The under-bed light as a switch: on/off toggle only when the reported state
+  # differs, the state comes from the base's status notifications.
+  - platform: template
+    id: bed${n}_light
+    name: "Bed ${n} light"
+    icon: mdi:lightbulb
+    restore_mode: DISABLED
+    lambda: |-
+      int8_t s = id(bed${n}).light_state();
+      if (s < 0) return {};
+      return s == 1;
+    turn_on_action:
+      - lambda: id(bed${n}).light_set(true);
+    turn_off_action:
+      - lambda: id(bed${n}).light_set(false);
   # Off: the ESP32 disconnects and stops reconnecting, so the HA integration
   # (or the phone app) can have the base. A base accepts one connection.
   - platform: ble_client
@@ -119,6 +138,37 @@ button:
     icon: mdi:numeric-4-box
     on_press:
       - lambda: id(bed${n}).recall_memory(4);
+  # Massage: each press is one tap of the key (one write, 100 ms, release).
+  - platform: template
+    name: "Bed ${n} massage toggle"
+    icon: mdi:vibrate
+    on_press:
+      - lambda: id(bed${n}).massage(leggett_bed::MASSAGE_TOGGLE);
+  - platform: template
+    name: "Bed ${n} massage head up"
+    icon: mdi:arrow-up-bold
+    on_press:
+      - lambda: id(bed${n}).massage(leggett_bed::MASSAGE_HEAD_UP);
+  - platform: template
+    name: "Bed ${n} massage head down"
+    icon: mdi:arrow-down-bold
+    on_press:
+      - lambda: id(bed${n}).massage(leggett_bed::MASSAGE_HEAD_DOWN);
+  - platform: template
+    name: "Bed ${n} massage foot up"
+    icon: mdi:arrow-up-bold-outline
+    on_press:
+      - lambda: id(bed${n}).massage(leggett_bed::MASSAGE_FOOT_UP);
+  - platform: template
+    name: "Bed ${n} massage foot down"
+    icon: mdi:arrow-down-bold-outline
+    on_press:
+      - lambda: id(bed${n}).massage(leggett_bed::MASSAGE_FOOT_DOWN);
+  - platform: template
+    name: "Bed ${n} massage mode"
+    icon: mdi:sine-wave
+    on_press:
+      - lambda: id(bed${n}).massage(leggett_bed::MASSAGE_MODE);
 
 # Time-based position ESTIMATES (no position feedback exists). Open = up,
 # close = down. A full open/close holds for the measured travel plus a margin

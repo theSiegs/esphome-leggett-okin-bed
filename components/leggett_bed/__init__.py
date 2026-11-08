@@ -40,6 +40,8 @@ CONF_LATE_FRAMES = "late_frames"
 CONF_BONDED = "bonded"
 CONF_ENCRYPTED = "encrypted"
 CONF_LIGHT = "light"
+CONF_ALARM = "alarm"
+CONF_SLEEP_TIMER = "sleep_timer"
 CONF_ON_FLAT_COMPLETE = "on_flat_complete"
 CONF_ON_HOLDS_CLEARED = "on_holds_cleared"
 
@@ -106,6 +108,11 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_LIGHT): binary_sensor.binary_sensor_schema(
                 device_class=DEVICE_CLASS_LIGHT
             ),
+            # CU170 status mask indicators (alarm armed, sleep timer armed).
+            cv.Optional(CONF_ALARM): binary_sensor.binary_sensor_schema(icon="mdi:alarm"),
+            cv.Optional(CONF_SLEEP_TIMER): binary_sensor.binary_sensor_schema(
+                icon="mdi:timer-outline"
+            ),
             cv.Optional(CONF_ON_FLAT_COMPLETE): automation.validate_automation(
                 {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(FlatCompleteTrigger)}
             ),
@@ -145,6 +152,10 @@ async def to_code(config):
         cg.add(var.set_encrypted_binary_sensor(await binary_sensor.new_binary_sensor(conf)))
     if conf := config.get(CONF_LIGHT):
         cg.add(var.set_light_binary_sensor(await binary_sensor.new_binary_sensor(conf)))
+    if conf := config.get(CONF_ALARM):
+        cg.add(var.set_alarm_binary_sensor(await binary_sensor.new_binary_sensor(conf)))
+    if conf := config.get(CONF_SLEEP_TIMER):
+        cg.add(var.set_sleep_timer_binary_sensor(await binary_sensor.new_binary_sensor(conf)))
 
     for conf in config.get(CONF_ON_FLAT_COMPLETE, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)

@@ -51,9 +51,10 @@ Per bed it keeps:
   release), memory recall (10 frames 100 ms apart, then silence; the box
   finishes the move itself and a release could cancel it), memory store (STORE
   `0x10000` 5 s, then the slot key 2 s, then release; slots 1, 2, 4 only, slot 3
-  is the fixed Snore position), light toggle (one 100 ms hold, then release).
-  Starting a program drops held motors; anything that was streaming is released
-  first.
+  is the fixed Snore position), taps for the light and the massage keys (one
+  frame, one 100 ms interval, then release). Starting a program drops held
+  motors; anything that was streaming is released first, so a massage or light
+  key is never ORed with a motor key.
 - **Stop**: clears everything at once, sends the CU170 stop key `0x00040000`
   (interrupts a running recall or store), then the release burst.
 
@@ -68,6 +69,14 @@ Safety:
   ~217 ms after the last frame.
 - `skip_unhandled_events` is set on the timer, so a stalled task never fires a
   burst of catch-up frames.
+
+- **Light state**: the base reports the under-bed light (and its alarm and
+  sleep-timer indicators) in its status notifications. After subscribing, the
+  component sends the app's four idle zero frames, which make the box report
+  its status without toggling anything. `light_set` toggles only when the
+  reported state differs and waits up to 3 s for the new state; without that
+  confirmation the state becomes unknown. While it is unknown `light_set` is
+  refused (and asks the box for its status again). A dropped link forgets it.
 
 ### Frames
 
@@ -166,6 +175,8 @@ is 1 or 2:
 | `recall_memory` | bed, slot 1-4 | Recall (3 = Snore) |
 | `store_memory` | bed, slot 1, 2, 4 | Save the current position into the slot |
 | `light_toggle` | bed | Toggle the under-bed light |
+| `light_set` | bed, on (bool) | Light on or off: toggles only if the reported state differs; refused while unknown |
+| `massage` | bed, control (`toggle`, `head_up`, `head_down`, `foot_up`, `foot_down`, `mode`) | One tap of a massage key: `toggle` is power (on and off), head/foot up/down the intensity, `mode` steps the wave pattern |
 
 Example:
 
@@ -175,9 +186,23 @@ data: {bed: 1, motor: head, direction: up, duration_ms: 12000}
 ```
 
 Entities per bed: estimate covers for head, feet, pillow tilt and lumbar
-(open = up, close = down), buttons (stop, flat, light, memories, pair now,
-forget bond), sensors (connected, RSSI, bonded, encrypted, under-bed light,
-max frame gap, late frames) and the Bluetooth link switch.
+(open = up, close = down), buttons (stop, flat, light toggle, memories, the six
+massage controls, pair now, forget bond), the light switch (`Bed N light`,
+driven by `light_set`, state from the base), sensors (connected, RSSI, bonded,
+encrypted, under-bed light, alarm, sleep timer, max frame gap, late frames) and
+the Bluetooth link switch.
+
+Not provided, on purpose:
+
+- **Anti-snore**: on this base it is the same key and the same recall burst as
+  memory 3 (`0x4000`). Use `recall_memory` with slot 3 or the "snore (memory
+  3)" button.
+- **Massage off**: the base has no discrete off key; `toggle` switches massage
+  on and off.
+- **Setting or cancelling the sleep timer and the alarm**: the integration's
+  `leggett_sleep_timer` / `leggett_alarm_timer` frames come from the app and are
+  not hardware-verified on the CU170, and an expiring sleep timer moves the bed
+  on its own. Only the indicators are exposed.
 
 **The covers are estimates.** The base reports no position. They time moves
 with the measured empty-bed travel times (substitutions `*_up_s`/`*_down_s`)
@@ -201,7 +226,7 @@ freezes them where they are. Memory recalls and the handset are not tracked.
 | `gap_warning` | `150ms` | log gaps longer than this |
 | `log_frames` | `false` | log every frame |
 | `max_frame_gap`, `late_frames` | | sensors |
-| `bonded`, `encrypted`, `light` | | binary sensors |
+| `bonded`, `encrypted`, `light`, `alarm`, `sleep_timer` | | binary sensors |
 | `on_flat_complete` | | trigger, `duration_ms` |
 | `on_holds_cleared` | | trigger: stop/flat/recall/store/link loss dropped motor holds |
 
@@ -210,8 +235,11 @@ freezes them where they are. Memory recalls and the handset are not tracked.
 `tests/host/run.sh` compiles the real engine (`leggett_bed.cpp`) on the host
 against stub ESPHome/ESP-IDF headers with a fake clock and checks the frames it
 writes: single and combined moves, stop, per-motor stop, reversal, renewal,
-recall, store, flat, the 60 s cap, light tap, link loss, both frame formats and
-the 50 ms cadence. It needs a host C++ compiler (`g++`, or set `CXX`).
+recall, store, flat, the 60 s cap, light tap, every massage tap (words, both
+frame formats, timing, never mixed with motors), the status request on
+subscribe, `light_set` against reported, pending and unconfirmed states, link
+loss, both frame formats and the 50 ms cadence. It needs a host C++ compiler
+(`g++`, or set `CXX`; `zig c++` from the `ziglang` package works).
 
 ## Protocol source
 

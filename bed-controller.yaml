@@ -132,6 +132,27 @@ api:
         - lambda: |-
             auto *b = leggett_bed::LeggettBed::get(bed);
             if (b != nullptr) b->light_toggle();
+    # light_set(bed, on): switch the under-bed light on or off. Toggles only when
+    # the base's reported state differs; refused while the state is unknown.
+    - action: light_set
+      variables:
+        bed: int
+        "on": bool
+      then:
+        - lambda: |-
+            auto *b = leggett_bed::LeggettBed::get(bed);
+            if (b != nullptr) b->light_set(on);
+    # massage(bed, control toggle|head_up|head_down|foot_up|foot_down|mode):
+    # one tap of the massage key. toggle is power (no separate off on this
+    # base), head/foot up/down the intensity, mode the wave pattern step.
+    - action: massage
+      variables:
+        bed: int
+        control: string
+      then:
+        - lambda: |-
+            auto *b = leggett_bed::LeggettBed::get(bed);
+            if (b != nullptr) b->massage(control);
 
 ota:
   - platform: esphome

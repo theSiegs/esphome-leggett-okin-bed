@@ -112,6 +112,30 @@ struct TestBed : LeggettBed {
     p.disconnect.reason = 0x08;
     this->gattc_event_handler(ESP_GATTC_DISCONNECT_EVT, 3, &p);
   }
+  // CU170 status notification: 09 0B, the mask twice, ten trailing bytes.
+  void notify(uint32_t mask) {
+    uint8_t v[20];
+    memset(v, 0xFF, sizeof(v));
+    v[0] = 0x09;
+    v[1] = 0x0B;
+    for (int i = 0; i < 2; i++) {
+      v[2 + 4 * i] = mask >> 24;
+      v[3 + 4 * i] = mask >> 16;
+      v[4 + 4 * i] = mask >> 8;
+      v[5 + 4 * i] = mask;
+    }
+    esp_ble_gattc_cb_param_t p{};
+    p.notify.conn_id = 1;
+    p.notify.handle = this->client.status_chr.handle;
+    p.notify.value = v;
+    p.notify.value_len = sizeof(v);
+    this->gattc_event_handler(ESP_GATTC_NOTIFY_EVT, 3, &p);
+  }
+  void notify_registered() {
+    esp_ble_gattc_cb_param_t p{};
+    p.reg_for_notify.handle = this->client.status_chr.handle;
+    this->gattc_event_handler(ESP_GATTC_REG_FOR_NOTIFY_EVT, 3, &p);
+  }
   uint32_t last_flat_ms{0};
   int holds_cleared{0};
 };
@@ -457,6 +481,186 @@ static void test_50ms() {
   CHECK(zeros.size() == 4 && zeros[1] - zeros[0] == 100 && zeros[3] - zeros[2] == 100, "zero spacing");
 }
 
+
+// A tap: the key once, then exactly four zero frames 100 ms apart, starting
+// one 100 ms interval after the key (integration _tap_keycode + LEGGETT_HOLD).
+static void check_tap(const std::vector<Frame> &fs, int64_t t0, uint32_t key, const char *what) {
+  CHECK(fs.size() == 5, "%s: frames %zu", what, fs.size());
+  if (fs.size() != 5)
+    return;
+  CHECK(fs[0].word() == key && fs[0].t_ms == t0, "%s: key 0x%08x at %lld", what, fs[0].word(), (long long) fs[0].t_ms);
+  for (int i = 1; i < 5; i++)
+    CHECK(fs[i].word() == 0 && fs[i].t_ms == t0 + i * 100, "%s: zero %d at %lld", what, i, (long long) fs[i].t_ms);
+}
+
+static void test_massage() {
+  std::printf("massage taps: words, plain and envelope bytes, timing\n");
+  struct Case {
+    const char *control;
+    uint32_t key;
+    std::vector<uint8_t> plain, envelope;  // ha-adjustable-bed okin-nframe.md, Leggett Okin keys
+  };
+  const Case cases[] = {
+      {"toggle", 0x00000100, {0x04, 0x02, 0x00, 0x00, 0x01, 0x00}, {0xE5, 0xFE, 0x16, 0x00, 0x00, 0x01, 0x00, 0x05}},
+      {"head_up", 0x00000800, {0x04, 0x02, 0x00, 0x00, 0x08, 0x00}, {0xE5, 0xFE, 0x16, 0x00, 0x00, 0x08, 0x00, 0xFE}},
+      {"head_down", 0x00800000, {0x04, 0x02, 0x00, 0x80, 0x00, 0x00}, {0xE5, 0xFE, 0x16, 0x00, 0x80, 0x00, 0x00, 0x86}},
+      {"foot_up", 0x00000400, {0x04, 0x02, 0x00, 0x00, 0x04, 0x00}, {0xE5, 0xFE, 0x16, 0x00, 0x00, 0x04, 0x00, 0x02}},
+      {"foot_down", 0x01000000, {0x04, 0x02, 0x01, 0x00, 0x00, 0x00}, {0xE5, 0xFE, 0x16, 0x01, 0x00, 0x00, 0x00, 0x05}},
+      {"mode", 0x10000000, {0x04, 0x02, 0x10, 0x00, 0x00, 0x00}, {0xE5, 0xFE, 0x16, 0x10, 0x00, 0x00, 0x00, 0xF6}},
+  };
+  for (const auto &c : cases) {
+    for (int rev = 1; rev >= 0; rev--) {
+      auto *b = fresh(100, rev == 1);
+      run_to(1000);
+      g_frames.clear();
+      CHECK(b->massage(c.control), "%s refused", c.control);
+      run_to(3000);
+      check_tap(g_frames, 1000, c.key, c.control);
+      if (!g_frames.empty())
+        CHECK(g_frames[0].bytes == (rev == 1 ? c.plain : c.envelope), "%s: revision %d bytes", c.control, rev);
+      CHECK(b->holds_cleared == 0, "%s: holds_cleared %d", c.control, b->holds_cleared);
+    }
+  }
+  // Aliases and the enum overload.
+  auto *b = fresh();
+  CHECK(b->massage("Head-Up"), "Head-Up refused");
+  run_to(1000);
+  CHECK(!g_frames.empty() && g_frames[0].word() == KEY_MASSAGE_HEAD_UP, "alias word");
+  g_frames.clear();
+  CHECK(b->massage(MASSAGE_FOOT_DOWN), "enum refused");
+  run_to(2000);
+  check_tap(g_frames, 1000, KEY_MASSAGE_FOOT_DOWN, "enum foot_down");
+  // No discrete off on this base, and nothing unknown is sent.
+  g_frames.clear();
+  CHECK(!b->massage("off"), "off accepted");
+  CHECK(!b->massage("wave2"), "unknown accepted");
+  run_to(3000);
+  CHECK(g_frames.empty(), "frames for a refused control");
+}
+
+static bool has_motor_and_other(const Frame &f) {
+  uint32_t motors = 0xFF;  // head, feet, pillow, lumbar up/down
+  return (f.word() & motors) != 0 && (f.word() & ~motors) != 0;
+}
+
+static void test_massage_never_mixed() {
+  std::printf("massage during a move: release first, never ORed\n");
+  auto *b = fresh();
+  b->move("head", true, 5000);
+  run_to(350);
+  CHECK(b->massage("mode"), "massage refused");
+  run_to(3000);
+  auto fs = frames_between(350, 3000);
+  CHECK(fs.size() == 9, "4 zeros + tap (1 + 4), got %zu", fs.size());
+  if (fs.size() == 9) {
+    for (int i = 0; i < 4; i++)
+      CHECK(fs[i].word() == 0 && fs[i].t_ms == 350 + i * 100, "release %d", i);
+    check_tap(std::vector<Frame>(fs.begin() + 4, fs.end()), 750, KEY_MASSAGE_MODE, "after move");
+  }
+  CHECK(b->holds_cleared == 1, "holds_cleared %d", b->holds_cleared);
+  for (auto &f : g_frames)
+    CHECK(!has_motor_and_other(f), "mixed word 0x%08x", f.word());
+
+  std::printf("move during a massage tap: tap released first\n");
+  b = fresh();
+  b->massage("toggle");
+  run_to(50);
+  b->move("feet", true, 300);
+  run_to(2000);
+  CHECK(g_frames.size() >= 6 && g_frames[0].word() == KEY_MASSAGE_TOGGLE, "tap first");
+  if (g_frames.size() >= 6) {
+    for (int i = 1; i < 5; i++)
+      CHECK(g_frames[i].word() == 0, "release %d before the move, got 0x%08x", i, g_frames[i].word());
+    CHECK(g_frames[5].word() == KEY_FEET_UP, "then the move");
+  }
+  for (auto &f : g_frames)
+    CHECK(!has_motor_and_other(f), "mixed word 0x%08x", f.word());
+}
+
+static void test_status_request() {
+  std::printf("subscribing asks for status with four idle zero frames\n");
+  auto *b = fresh();
+  run_to(1000);
+  g_frames.clear();
+  b->notify_registered();
+  run_to(2000);
+  CHECK(g_frames.size() == 4, "frames %zu", g_frames.size());
+  for (size_t i = 0; i < g_frames.size(); i++)
+    CHECK(g_frames[i].word() == 0 && g_frames[i].t_ms == 1000 + int64_t(i) * 100, "zero %zu at %lld", i,
+          (long long) g_frames[i].t_ms);
+  // Not while something streams.
+  b->move("head", true, 1000);
+  run_to(2350);
+  size_t n = g_frames.size();
+  b->notify_registered();
+  run_to(2360);
+  CHECK(g_frames.size() == n, "status zeros cut into a move");
+  run_to(2450);
+  CHECK(g_frames.size() == n + 1 && g_frames.back().word() == KEY_HEAD_UP, "move interrupted by the status request");
+}
+
+static void test_light_set() {
+  std::printf("light_set follows the reported state\n");
+  auto *b = fresh();
+  CHECK(b->light_state() == -1, "state known before any report");
+  // Unknown: refused; the base is asked for its status instead (zeros, no toggle).
+  CHECK(!b->light_set(true), "light_set accepted while unknown");
+  run_to(1000);
+  CHECK(g_frames.size() == 4, "status request frames %zu", g_frames.size());
+  for (auto &f : g_frames)
+    CHECK(f.word() == 0, "light key sent while unknown");
+
+  b->notify(0x00000000);  // light off
+  CHECK(b->light_state() == 0, "state %d", b->light_state());
+  g_frames.clear();
+  CHECK(b->light_set(false), "light_set(false) when off");
+  run_to(2000);
+  CHECK(g_frames.empty(), "toggled although already off");
+
+  CHECK(b->light_set(true), "light_set(true) refused");
+  run_to(3000);
+  check_tap(g_frames, 2000, KEY_LIGHT, "light on");
+  // Waiting for confirmation: a repeat must not toggle it back off.
+  g_frames.clear();
+  CHECK(b->light_set(true), "repeat refused");
+  b->notify(0x00000000);  // the receipt carries the old state
+  CHECK(b->light_set(true), "repeat after receipt refused");
+  run_to(3500);
+  CHECK(g_frames.empty(), "toggled twice");
+  b->notify(STATUS_LIGHT_MASK | STATUS_SLEEP_TIMER_MASK);  // the new state
+  CHECK(b->light_state() == 1, "state %d", b->light_state());
+  b->loop();
+  run_to(6000);
+  b->loop();
+  CHECK(b->light_state() == 1, "confirmed state dropped");
+  CHECK(b->light_set(true), "light_set(true) when on");
+  run_to(7000);
+  CHECK(g_frames.empty(), "toggled although already on");
+
+  // light_toggle with a known state also waits for the new one.
+  CHECK(b->light_toggle(), "toggle refused");
+  CHECK(b->light_set(false), "light_set(false) after toggle refused");
+  run_to(8000);
+  CHECK(g_frames.size() == 5 && g_frames[0].word() == KEY_LIGHT, "toggle frames %zu", g_frames.size());
+
+  std::printf("unconfirmed toggle leaves the state unknown\n");
+  b->notify(0x00000000);
+  g_frames.clear();
+  CHECK(b->light_set(true), "light_set(true) refused");
+  run_to(10000);
+  b->loop();
+  CHECK(b->light_state() == 0, "state changed before the timeout");
+  run_to(11100);
+  b->loop();
+  CHECK(b->light_state() == -1, "state %d after 3 s without confirmation", b->light_state());
+
+  std::printf("link loss forgets the light state\n");
+  b->notify(STATUS_LIGHT_MASK);
+  b->drop_link();
+  CHECK(b->light_state() == -1, "state kept across the link drop");
+  CHECK(!b->light_set(false), "light_set accepted without a link");
+}
+
 int main(int argc, char **argv) {
   g_verbose = argc > 1 && std::string(argv[1]) == "-v";
   test_single_move();
@@ -475,6 +679,10 @@ int main(int argc, char **argv) {
   test_not_ready();
   test_envelope();
   test_50ms();
+  test_massage();
+  test_massage_never_mixed();
+  test_status_request();
+  test_light_set();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   if (g_failures && g_verbose)
     dump();

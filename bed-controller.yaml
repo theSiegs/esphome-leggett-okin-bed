@@ -12,13 +12,16 @@ substitutions:
   gap_warning: 150ms
   log_frames: "false"
 
-  # Measured full travel from flat, empty bed, in seconds.
+  # Measured full travel from flat, in seconds, with a power meter on the
+  # bed's outlet. These are the times with someone lying on the bed, the usual
+  # case. Empty bed, for reference: head 34 up / 36 down, feet 20.5 / 17.5,
+  # lumbar 13 / 9.5, pillow 12.5 / 9. Pillow was only measured empty.
   head_up_s: "34"
-  head_down_s: "36"
-  feet_up_s: "20.5"
-  feet_down_s: "17.5"
-  lumbar_up_s: "13"
-  lumbar_down_s: "9.5"
+  head_down_s: "30.5"
+  feet_up_s: "22"
+  feet_down_s: "18.5"
+  lumbar_up_s: "12"
+  lumbar_down_s: "8.5"
   pillow_up_s: "12.5"
   pillow_down_s: "9"
   # Extra hold when a cover is sent all the way, so the motor reaches its limit.

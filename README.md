@@ -235,7 +235,7 @@ Not provided, on purpose:
 
 **The covers are estimates.** The base reports no position. The engine times
 every run of each motor from the frames it actually sends, with the measured
-empty-bed travel times (substitutions `*_up_s`/`*_down_s`), so the covers
+travel times (substitutions `*_up_s`/`*_down_s`, measured with someone on the bed), so the covers
 follow everything the ESP32 does:
 
 - `move`, the covers themselves, `stop_motor` and `stop`: the motor ran from

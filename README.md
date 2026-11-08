@@ -32,9 +32,10 @@ Home Assistant ──(ESPHome API: actions, covers, buttons)──> ESP32
 - `bed-controller.yaml`: board, Wi-Fi, API (with the actions), OTA, BLE
   security, the two bed packages, travel-time substitutions.
 - `packages/bed.yaml`: everything for one bed: `ble_client`, the engine,
-  connected/RSSI/bond/encryption/light sensors, buttons, a Bluetooth link
-  switch and four estimate covers. Included twice with `n` and `mac`.
-- `components/leggett_bed/`: the external component (C++ engine + codegen).
+  connected/RSSI/bond/encryption/light/active sensors, buttons, the light and
+  Bluetooth link switches and four estimate covers. Included twice with `n` and `mac`.
+- `components/leggett_bed/`: the external component (C++ engine + codegen),
+  with the `leggett_bed` cover platform for the position estimates.
 
 ### The engine
 
@@ -48,8 +49,8 @@ Per bed it keeps:
   that motor. When every key has expired, the release burst follows: 4 zero
   frames 100 ms apart.
 - **Exclusive programs**: Flat (held key `0x08000000` for 45 s by default, then
-  release), memory recall (10 frames 100 ms apart, then silence; the box
-  finishes the move itself and a release could cancel it), memory store (STORE
+  release), memory recall (the memory key held for `memory_hold`, 40 s by
+  default, then release; see below), memory store (STORE
   `0x10000` 5 s, then the slot key 2 s, then release; slots 1, 2, 4 only, slot 3
   is the fixed Snore position), taps for the light and the massage keys (one
   frame, one 100 ms interval, then release). Starting a program drops held
@@ -57,6 +58,23 @@ Per bed it keeps:
   key is never ORed with a motor key.
 - **Stop**: clears everything at once, sends the CU170 stop key `0x00040000`
   (interrupts a running recall or store), then the release burst.
+
+**Memory recall is a held key.** These CU170 boxes are set to hold-required
+presets: they drive toward a stored position only while the memory key keeps
+arriving. The integration's one-shot burst (10 frames) moved the motors for
+under 2 s on the real beds. So `recall_memory` streams the memory key every
+100 ms for `memory_hold` (substitution `memory_hold_s`, 40 s; the slowest full
+travel is ~36 s, head down) and then sends the release burst, like Flat. Slot 3
+(Snore) uses the same path. A stop, a move, Flat, a store or another recall
+pre-empts it at once (a stop with the CU170 stop key, the others with the
+release burst first). **Expected, to be verified on hardware:** the box stops
+each motor at the stored position on its own while the key is still held, so
+the rest of the hold does nothing. If a bed overshoots or keeps going, shorten
+`memory_hold_s` or use `recall_memory_for` with a shorter hold.
+
+Memory store matches the integration's `program_memory`: STORE held 5 s (50
+frames), then the slot key held 2 s (20 frames) with no zero frame between the
+two stages, then the four-frame release. Not hardware-tested yet.
 
 Safety:
 
@@ -73,10 +91,13 @@ Safety:
 - **Light state**: the base reports the under-bed light (and its alarm and
   sleep-timer indicators) in its status notifications. After subscribing, the
   component sends the app's four idle zero frames, which make the box report
-  its status without toggling anything. `light_set` toggles only when the
-  reported state differs and waits up to 3 s for the new state; without that
-  confirmation the state becomes unknown. While it is unknown `light_set` is
-  refused (and asks the box for its status again). A dropped link forgets it.
+  its status without toggling anything. `light_set` decides from the last
+  reported state and toggles when it differs. While a toggle is in flight (up
+  to 3 s, until a report shows the new state) a repeated `light_set` to the
+  same state does not toggle again. If nothing was reported on this link yet,
+  it sends the idle frames, waits up to 1.5 s for the report and then decides.
+  Every decision is logged at INFO (`light_set on: the base reports it off;
+  toggling`). A dropped link forgets the state.
 
 ### Frames
 
@@ -172,10 +193,11 @@ is 1 or 2:
 | `stop` | bed | CU170 stop + release, everything |
 | `flat` | bed | Hold Flat 45 s |
 | `flat_for` | bed, duration_s | Hold Flat duration_s (max 60) |
-| `recall_memory` | bed, slot 1-4 | Recall (3 = Snore) |
+| `recall_memory` | bed, slot 1-4 | Hold the memory key for `memory_hold_s` (40 s), then release (3 = Snore) |
+| `recall_memory_for` | bed, slot 1-4, hold_s | The same with an explicit hold, 1-60 s (0 = `memory_hold_s`) |
 | `store_memory` | bed, slot 1, 2, 4 | Save the current position into the slot |
 | `light_toggle` | bed | Toggle the under-bed light |
-| `light_set` | bed, on (bool) | Light on or off: toggles only if the reported state differs; refused while unknown |
+| `light_set` | bed, on (bool) | Light on or off: toggles only if the reported state differs; asks the base first if nothing was reported yet |
 | `massage` | bed, control (`toggle`, `head_up`, `head_down`, `foot_up`, `foot_down`, `mode`) | One tap of a massage key: `toggle` is power (on and off), head/foot up/down the intensity, `mode` steps the wave pattern |
 
 Example:
@@ -185,18 +207,25 @@ action: esphome.bed_controller_move
 data: {bed: 1, motor: head, direction: up, duration_ms: 12000}
 ```
 
+Every action returns as soon as the command is queued; none blocks for the
+movement. To wait for a move, Flat or recall to finish, wait for "Bed N active"
+(`binary_sensor.<device>_bed_N_active`) to turn off. It is on while anything is
+sent, including the release burst, and turns off ~0.4 s after the last key
+frame. For a recall that is `memory_hold_s` plus ~0.5 s, unless something
+pre-empts it.
+
 Entities per bed: estimate covers for head, feet, pillow tilt and lumbar
 (open = up, close = down), buttons (stop, flat, light toggle, memories, the six
 massage controls, pair now, forget bond), the light switch (`Bed N light`,
 driven by `light_set`, state from the base), sensors (connected, RSSI, bonded,
-encrypted, under-bed light, alarm, sleep timer, max frame gap, late frames) and
-the Bluetooth link switch.
+encrypted, under-bed light, alarm, sleep timer, active, estimates reliable, max
+frame gap, late frames) and the Bluetooth link switch.
 
 Not provided, on purpose:
 
-- **Anti-snore**: on this base it is the same key and the same recall burst as
-  memory 3 (`0x4000`). Use `recall_memory` with slot 3 or the "snore (memory
-  3)" button.
+- **Anti-snore**: on this base it is the same key as memory 3 (`0x4000`). Use
+  `recall_memory` with slot 3 or the "snore (memory 3)" button; it is held like
+  every recall.
 - **Massage off**: the base has no discrete off key; `toggle` switches massage
   on and off.
 - **Setting or cancelling the sleep timer and the alarm**: the integration's
@@ -204,11 +233,28 @@ Not provided, on purpose:
   not hardware-verified on the CU170, and an expiring sleep timer moves the bed
   on its own. Only the indicators are exposed.
 
-**The covers are estimates.** The base reports no position. They time moves
-with the measured empty-bed travel times (substitutions `*_up_s`/`*_down_s`)
-and only know about moves they started. A Flat that ran at least
-`flat_reset_min_s` resets them to 0; a stop, recall, store or link loss
-freezes them where they are. Memory recalls and the handset are not tracked.
+**The covers are estimates.** The base reports no position. The engine times
+every run of each motor from the frames it actually sends, with the measured
+empty-bed travel times (substitutions `*_up_s`/`*_down_s`), so the covers
+follow everything the ESP32 does:
+
+- `move`, the covers themselves, `stop_motor` and `stop`: the motor ran from
+  the first frame with its key to the first frame without it (the actual
+  elapsed time, not the requested one). A run at least as long as the full
+  travel puts the motor at its limit exactly.
+- Flat: every motor counts as moving down while Flat is held. A Flat that ran
+  at least `flat_reset_min_s` sets every estimate to 0.
+- Link loss: the run ends at the CU170 watchdog, 217 ms after the last frame.
+- Memory recall: the box moves to a stored position the estimates do not know.
+  The covers freeze where they were and "Bed N estimates reliable" turns off.
+  Each motor becomes reliable again after a run long enough to reach a limit
+  (a cover sent fully open or closed does this) or after a full Flat.
+- Massage, light and store do not move the estimates.
+- The handset, the phone app and the base's own sleep timer are not seen.
+
+A cover sent fully open or closed holds for the full travel plus
+`endstop_margin_ms`; a partial target is a timed move from the current
+estimate. Positions and reliability are saved and restored across reboots.
 
 ## Configuration reference (`leggett_bed`)
 
@@ -226,18 +272,27 @@ freezes them where they are. Memory recalls and the handset are not tracked.
 | `gap_warning` | `150ms` | log gaps longer than this |
 | `log_frames` | `false` | log every frame |
 | `max_frame_gap`, `late_frames` | | sensors |
-| `bonded`, `encrypted`, `light`, `alarm`, `sleep_timer` | | binary sensors |
+| `memory_hold` | `40s` | how long `recall_memory` holds the memory key (1-60 s) |
+| `flat_reset_min` | `45s` | a Flat at least this long resets every estimate to 0 |
+| `bonded`, `encrypted`, `light`, `alarm`, `sleep_timer`, `active`, `estimates_valid` | | binary sensors |
 | `on_flat_complete` | | trigger, `duration_ms` |
 | `on_holds_cleared` | | trigger: stop/flat/recall/store/link loss dropped motor holds |
+
+Cover platform `leggett_bed`: `leggett_bed_id`, `motor` (`head`, `feet`,
+`pillow`, `lumbar`), `up_duration`, `down_duration` (full travel), and
+`endstop_margin` (default `3s`), plus the usual cover options.
 
 ## Tests
 
 `tests/host/run.sh` compiles the real engine (`leggett_bed.cpp`) on the host
 against stub ESPHome/ESP-IDF headers with a fake clock and checks the frames it
 writes: single and combined moves, stop, per-motor stop, reversal, renewal,
-recall, store, flat, the 60 s cap, light tap, every massage tap (words, both
-frame formats, timing, never mixed with motors), the status request on
-subscribe, `light_set` against reported, pending and unconfirmed states, link
+the held recall (default, explicit and capped holds, Snore, pre-emption by
+stop, a move and another recall), store, flat, the 60 s cap, light tap, every
+massage tap (words, both frame formats, timing, never mixed with motors), the
+status request on subscribe, `light_set` (reported off then on, in-flight,
+unconfirmed and not-yet-reported states), the position estimates (move, stop,
+stop_motor, reversal, clamping, Flat, recall, link loss), the active flag, link
 loss, both frame formats and the 50 ms cadence. It needs a host C++ compiler
 (`g++`, or set `CXX`; `zig c++` from the `ziglang` package works).
 

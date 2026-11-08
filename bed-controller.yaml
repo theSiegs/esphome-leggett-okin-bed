@@ -24,6 +24,9 @@ substitutions:
   # Extra hold when a cover is sent all the way, so the motor reaches its limit.
   endstop_margin_ms: "3000"
 
+  # Memory recall holds the memory key this long (hold-required presets); the
+  # box stops at the stored position on its own. Worst-case travel is ~36 s.
+  memory_hold_s: "40"
   # Flat is a held key; the head needs ~45 s to be sure it is flat.
   flat_default_s: "45"
   # A Flat that ran at least this long resets the estimate covers to 0.
@@ -106,7 +109,9 @@ api:
         - lambda: |-
             auto *b = leggett_bed::LeggettBed::get(bed);
             if (b != nullptr) b->flat(duration_s > 0 ? uint32_t(duration_s) : ${flat_default_s});
-    # recall_memory(bed, slot 1-4; 3 is the factory Snore position)
+    # recall_memory(bed, slot 1-4; 3 is the factory Snore position): holds the
+    # memory key for memory_hold_s (40 s), then releases. Returns at once; the
+    # "Bed N active" sensor is on while the hold runs. stop pre-empts it.
     - action: recall_memory
       variables:
         bed: int
@@ -115,6 +120,17 @@ api:
         - lambda: |-
             auto *b = leggett_bed::LeggettBed::get(bed);
             if (b != nullptr) b->recall_memory(slot);
+    # recall_memory_for(bed, slot, hold_s): the same with an explicit hold
+    # (1-60 s; 0 = memory_hold_s).
+    - action: recall_memory_for
+      variables:
+        bed: int
+        slot: int
+        hold_s: int
+      then:
+        - lambda: |-
+            auto *b = leggett_bed::LeggettBed::get(bed);
+            if (b != nullptr) b->recall_memory(slot, hold_s > 0 ? uint32_t(hold_s) : 0u);
     # store_memory(bed, slot 1, 2 or 4): saves the CURRENT position into the slot
     # (STORE held 5 s, then the slot key 2 s), as the HA integration does.
     - action: store_memory

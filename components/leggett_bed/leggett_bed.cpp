@@ -70,13 +70,14 @@ void LeggettBed::dump_config() {
                 "  Max hold: %" PRIu32 " ms\n"
                 "  CU170 stop key: %s\n"
                 "  Require encryption: %s\n"
-                "  Gap warning: %" PRIu32 " ms",
+                "  Gap warning: %" PRIu32 " ms\n"
+                "  Memory hold: %" PRIu32 " ms",
                 this->bed_number_,
                 this->frame_format_ == FrameFormat::AUTO    ? "auto"
                 : this->frame_format_ == FrameFormat::PLAIN ? "plain (revision 1)"
                                                             : "envelope (revision 0)",
                 this->refresh_ms_, this->release_frames_, this->max_hold_ms_, YESNO(this->use_stop_key_),
-                YESNO(this->require_encryption_), this->gap_warning_ms_);
+                YESNO(this->require_encryption_), this->gap_warning_ms_, this->memory_hold_ms_);
 }
 
 void LeggettBed::loop() {
@@ -96,6 +97,14 @@ void LeggettBed::loop() {
   uint32_t flat_ms = this->flat_done_ms_.exchange(0);
   if (flat_ms != 0) {
     ESP_LOGI(TAG, "[bed %u] Flat completed after %" PRIu32 " ms", this->bed_number_, flat_ms);
+    if (flat_ms >= this->flat_reset_ms_) {
+      // A Flat this long leaves every motor at its lower limit.
+      std::lock_guard<std::mutex> guard(this->lock_);
+      for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
+        this->est_pos_[m] = 0.0f;
+        this->est_valid_[m] = true;
+      }
+    }
     this->flat_complete_callback_.call(flat_ms);
   }
   uint32_t errs = this->write_errors_.exchange(0);
@@ -104,12 +113,27 @@ void LeggettBed::loop() {
 
   uint32_t now = millis();
   if (this->light_pending_ >= 0 && int32_t(now - this->light_pending_until_) > 0) {
-    // As the integration: an unconfirmed toggle leaves the state unknown.
-    ESP_LOGW(TAG, "[bed %u] The base did not confirm the light %s; light state unknown", this->bed_number_,
-             this->light_pending_ ? "on" : "off");
+    // The last report stays the reference: every write draws a fresh one.
+    ESP_LOGW(TAG, "[bed %u] The base did not confirm the light %s within %" PRIu32 " ms; last reported: %s",
+             this->bed_number_, this->light_pending_ ? "on" : "off", LIGHT_CONFIRM_MS,
+             this->light_state_ < 0 ? "unknown" : this->light_state_ ? "on" : "off");
     this->light_pending_ = -1;
-    this->light_state_ = -1;
   }
+  if (this->light_wanted_ >= 0 && int32_t(now - this->light_wanted_until_) > 0) {
+    ESP_LOGW(TAG, "[bed %u] light_set %s: no status report from the base within %" PRIu32 " ms; not switching",
+             this->bed_number_, this->light_wanted_ ? "on" : "off", LIGHT_STATUS_WAIT_MS);
+    this->light_wanted_ = -1;
+  }
+#ifdef USE_BINARY_SENSOR
+  int8_t active = this->is_active() ? 1 : 0;
+  if (active != this->active_published_ && this->active_sensor_ != nullptr)
+    this->active_sensor_->publish_state(active);
+  this->active_published_ = active;
+  int8_t valid = this->estimates_valid() ? 1 : 0;
+  if (valid != this->valid_published_ && this->estimates_valid_sensor_ != nullptr)
+    this->estimates_valid_sensor_->publish_state(valid);
+  this->valid_published_ = valid;
+#endif
   if (now - this->last_bond_check_ > 5000) {
     this->last_bond_check_ = now;
 #ifdef USE_BINARY_SENSOR
@@ -201,10 +225,12 @@ void LeggettBed::on_link_ready_change_() {
     // A report from an earlier link says nothing about now (integration on_disconnect).
     this->light_state_ = -1;
     this->light_pending_ = -1;
+    this->light_wanted_ = -1;
   }
   if (was && !ready) {
     {
       std::lock_guard<std::mutex> guard(this->lock_);
+      this->close_runs_after_loss_locked_(esp_timer_get_time());
       this->clear_all_locked_();
       this->end_session_locked_(esp_timer_get_time());
     }
@@ -373,6 +399,13 @@ void LeggettBed::handle_status_notify_(const uint8_t *data, uint16_t len) {
   this->light_state_ = (mask & STATUS_LIGHT_MASK) != 0 ? 1 : 0;
   if (this->light_pending_ == this->light_state_)
     this->light_pending_ = -1;
+  if (this->light_wanted_ >= 0) {
+    bool on = this->light_wanted_ == 1;
+    this->light_wanted_ = -1;
+    ESP_LOGI(TAG, "[bed %u] light_set %s: the base reports the light %s", this->bed_number_, on ? "on" : "off",
+             this->light_state_ ? "on" : "off");
+    this->light_decide_(on);
+  }
 #ifdef USE_BINARY_SENSOR
   if (this->light_sensor_ != nullptr)
     this->light_sensor_->publish_state((mask & STATUS_LIGHT_MASK) != 0);
@@ -566,7 +599,9 @@ static uint32_t memory_key(int slot) {
   }
 }
 
-bool LeggettBed::recall_memory(int slot) {
+bool LeggettBed::recall_memory(int slot) { return this->recall_memory(slot, this->memory_hold_ms_ / 1000); }
+
+bool LeggettBed::recall_memory(int slot, uint32_t hold_s) {
   uint32_t key = memory_key(slot);
   if (key == 0) {
     ESP_LOGW(TAG, "[bed %u] Invalid memory slot %d (1-4; 3 is Snore)", this->bed_number_, slot);
@@ -574,16 +609,21 @@ bool LeggettBed::recall_memory(int slot) {
   }
   if (!this->check_can_command_("recall"))
     return false;
-  // A recall is a fixed burst and then silence: the box completes the move
-  // and a release could cancel it, so no zero frames follow.
+  // These CU170 boxes are in hold-required preset mode: they drive toward the
+  // stored position only while the memory key keeps arriving, and stop there
+  // on their own. So the key is held like Flat, then released.
+  uint32_t ms = hold_s * 1000;
+  if (ms == 0)
+    ms = this->memory_hold_ms_;
+  if (ms > this->max_hold_ms_)
+    ms = this->max_hold_ms_;
   Program p;
   p.kind = ProgramKind::RECALL;
   p.steps[0].word = key;
-  p.steps[0].frames = RECALL_FRAMES;
-  p.steps[0].spacing_us = RECALL_SPACING_MS * 1000;
+  p.steps[0].duration_us = ms * 1000;
   p.step_count = 1;
-  p.release_after = false;
-  ESP_LOGI(TAG, "[bed %u] Recall memory %d", this->bed_number_, slot);
+  p.release_after = true;
+  ESP_LOGI(TAG, "[bed %u] Recall memory %d (hold %" PRIu32 " ms)", this->bed_number_, slot, ms);
   return this->run_program_(p);
 }
 
@@ -626,9 +666,13 @@ bool LeggettBed::tap_(uint32_t word, const char *what) {
 }
 
 bool LeggettBed::light_toggle() {
-  int8_t expected = this->light_expected_();
+  // In flight: the toggle already sent decides; otherwise the last report.
+  int8_t expected = this->light_pending_ >= 0 ? this->light_pending_ : this->light_state_;
+  ESP_LOGI(TAG, "[bed %u] Light toggle (last reported: %s)", this->bed_number_,
+           this->light_state_ < 0 ? "unknown" : this->light_state_ ? "on" : "off");
   if (!this->tap_(KEY_LIGHT, "light toggle"))
     return false;
+  this->light_wanted_ = -1;
   if (expected >= 0) {
     this->light_pending_ = expected ? 0 : 1;
     this->light_pending_until_ = millis() + LIGHT_CONFIRM_MS;
@@ -639,23 +683,43 @@ bool LeggettBed::light_toggle() {
 bool LeggettBed::light_set(bool on) {
   if (!this->check_can_command_("light set"))
     return false;
-  int8_t expected = this->light_expected_();
-  if (expected < 0) {
-    ESP_LOGW(TAG, "[bed %u] Light state unknown: not switching it %s. Asked the base for its status; try again, "
-             "or use light_toggle", this->bed_number_, on ? "on" : "off");
+  if (this->light_pending_ < 0 && this->light_state_ < 0) {
+    // Nothing reported on this link yet: ask, and decide when the report comes.
+    ESP_LOGI(TAG, "[bed %u] light_set %s: light state not reported yet; asking the base and waiting up to %" PRIu32
+             " ms", this->bed_number_, on ? "on" : "off", LIGHT_STATUS_WAIT_MS);
+    this->light_wanted_ = on ? 1 : 0;
+    this->light_wanted_until_ = millis() + LIGHT_STATUS_WAIT_MS;
     this->request_status_();
-    return false;
-  }
-  if ((expected == 1) == on) {
-    ESP_LOGD(TAG, "[bed %u] Light already %s", this->bed_number_, on ? "on" : "off");
     return true;
   }
-  ESP_LOGI(TAG, "[bed %u] Light %s", this->bed_number_, on ? "on" : "off");
+  this->light_wanted_ = -1;
+  this->light_decide_(on);
+  return true;
+}
+
+void LeggettBed::light_decide_(bool on) {
+  const char *want = on ? "on" : "off";
+  if (this->light_pending_ >= 0) {
+    // A toggle is in flight; its receipt still carries the old state.
+    if ((this->light_pending_ == 1) == on) {
+      ESP_LOGI(TAG, "[bed %u] light_set %s: a toggle to %s is already in flight; not toggling again",
+               this->bed_number_, want, want);
+      return;
+    }
+    ESP_LOGI(TAG, "[bed %u] light_set %s: the toggle in flight goes the other way; toggling back", this->bed_number_,
+             want);
+  } else if ((this->light_state_ == 1) == on) {
+    ESP_LOGI(TAG, "[bed %u] light_set %s: the base reports it %s already; nothing to do", this->bed_number_, want,
+             want);
+    return;
+  } else {
+    ESP_LOGI(TAG, "[bed %u] light_set %s: the base reports it %s; toggling", this->bed_number_, want,
+             this->light_state_ ? "on" : "off");
+  }
   if (!this->tap_(KEY_LIGHT, "light set"))
-    return false;
+    return;
   this->light_pending_ = on ? 1 : 0;
   this->light_pending_until_ = millis() + LIGHT_CONFIRM_MS;
-  return true;
 }
 
 bool LeggettBed::massage(const std::string &control) {
@@ -679,17 +743,118 @@ void LeggettBed::request_status_() {
   {
     std::lock_guard<std::mutex> guard(this->lock_);
     // Only when idle: any frame already on the wire draws a status receipt.
-    if (this->program_.kind != ProgramKind::NONE || this->program_pending_ || this->streaming_ ||
-        this->release_left_ > 0)
+    if (this->active_locked_())
       return;
-    for (auto &h : this->held_) {
-      if (h.key != 0)
-        return;
-    }
     this->release_left_ = this->release_frames_;
     this->release_next_us_ = 0;
   }
   this->kick_();
+}
+
+// ---------------------------------------------------------------------------
+// position estimates: every motor run is timed from the frames actually sent
+// ---------------------------------------------------------------------------
+
+void LeggettBed::close_run_locked_(uint8_t m, int64_t end) {
+  int8_t dir = this->run_dir_[m];
+  if (dir == 0)
+    return;
+  this->run_dir_[m] = 0;
+  uint32_t travel_ms = dir > 0 ? this->travel_up_ms_[m] : this->travel_down_ms_[m];
+  if (travel_ms == 0)
+    return;
+  int64_t elapsed_us = end - this->run_start_us_[m];
+  if (elapsed_us <= 0)
+    return;
+  if (elapsed_us >= int64_t(travel_ms) * 1000) {
+    // Ran at least a full travel: whatever the start, it is at the limit now.
+    this->est_pos_[m] = dir > 0 ? 1.0f : 0.0f;
+    this->est_valid_[m] = true;
+    return;
+  }
+  float p = this->est_pos_[m] + dir * float(elapsed_us) / (float(travel_ms) * 1000.0f);
+  this->est_pos_[m] = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p;
+}
+
+void LeggettBed::account_locked_(uint32_t word, int64_t now) {
+  // Flat drives every motor down while it is held.
+  bool flat = (word & KEY_FLAT) != 0;
+  for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
+    int8_t dir = 0;
+    if (flat || (word & MOTOR_KEYS[m][0]))
+      dir = -1;
+    else if (word & MOTOR_KEYS[m][1])
+      dir = 1;
+    if (dir == this->run_dir_[m])
+      continue;
+    // The motor stops (or turns) at the first frame without its key.
+    this->close_run_locked_(m, now);
+    if (dir != 0) {
+      this->run_dir_[m] = dir;
+      this->run_start_us_[m] = now;
+    }
+  }
+}
+
+void LeggettBed::close_runs_after_loss_locked_(int64_t now) {
+  // No more frames: the box stops each motor its watchdog after the last one.
+  int64_t end = this->last_frame_us_ + int64_t(CU170_WATCHDOG_MS) * 1000;
+  if (end > now)
+    end = now;
+  for (uint8_t m = 0; m < MOTOR_COUNT; m++)
+    this->close_run_locked_(m, end);
+}
+
+LeggettBed::Estimate LeggettBed::get_estimate(Motor m) {
+  Estimate e{0.0f, 0, false};
+  if (m >= MOTOR_COUNT)
+    return e;
+  std::lock_guard<std::mutex> guard(this->lock_);
+  e.position = this->est_pos_[m];
+  e.valid = this->est_valid_[m];
+  e.direction = this->run_dir_[m];
+  if (e.direction != 0) {
+    uint32_t travel_ms = e.direction > 0 ? this->travel_up_ms_[m] : this->travel_down_ms_[m];
+    if (travel_ms != 0) {
+      int64_t elapsed_us = esp_timer_get_time() - this->run_start_us_[m];
+      float p = e.position + e.direction * float(elapsed_us) / (float(travel_ms) * 1000.0f);
+      e.position = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p;
+    }
+  }
+  return e;
+}
+
+void LeggettBed::restore_estimate(Motor m, float position, bool valid) {
+  if (m >= MOTOR_COUNT)
+    return;
+  std::lock_guard<std::mutex> guard(this->lock_);
+  this->est_pos_[m] = position < 0.0f ? 0.0f : position > 1.0f ? 1.0f : position;
+  this->est_valid_[m] = valid;
+}
+
+bool LeggettBed::estimates_valid() {
+  std::lock_guard<std::mutex> guard(this->lock_);
+  for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
+    if ((this->travel_up_ms_[m] != 0 || this->travel_down_ms_[m] != 0) && !this->est_valid_[m])
+      return false;
+  }
+  return true;
+}
+
+bool LeggettBed::active_locked_() const {
+  if (this->program_.kind != ProgramKind::NONE || this->program_pending_ || this->streaming_ ||
+      this->release_left_ > 0)
+    return true;
+  for (const auto &h : this->held_) {
+    if (h.key != 0)
+      return true;
+  }
+  return false;
+}
+
+bool LeggettBed::is_active() {
+  std::lock_guard<std::mutex> guard(this->lock_);
+  return this->active_locked_();
 }
 
 // ---------------------------------------------------------------------------
@@ -802,6 +967,7 @@ void LeggettBed::send_locked_(uint32_t word, int64_t now) {
                                            ESP_GATT_WRITE_TYPE_NO_RSP, ESP_GATT_AUTH_REQ_NONE);
   if (err != ESP_OK)
     this->write_errors_.fetch_add(1);
+  this->account_locked_(word, now);
 
   uint32_t gap_us = 0;
   if (this->session_active_) {
@@ -840,6 +1006,7 @@ void LeggettBed::tick_locked_(int64_t now) {
   if (!this->link_ready_.load()) {
     // No link: nothing can be sent, and the CU170 stops on its own ~217 ms
     // after the last frame. Drop every hold so nothing resumes on reconnect.
+    this->close_runs_after_loss_locked_(now);
     this->clear_all_locked_();
     this->end_session_locked_(now);
     return;
@@ -879,6 +1046,13 @@ void LeggettBed::tick_locked_(int64_t now) {
       this->step_next_send_us_ = 0;
       if (this->program_.kind == ProgramKind::FLAT)
         this->flat_started_us_ = now;
+      if (this->program_.kind == ProgramKind::RECALL) {
+        // The box drives toward a stored position we do not know.
+        for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
+          this->close_run_locked_(m, now);
+          this->est_valid_[m] = false;
+        }
+      }
     }
 
     // 4. Program steps.

@@ -316,14 +316,112 @@ static void test_renewal() {
 }
 
 static void test_recall() {
-  std::printf("recall memory 2\n");
+  std::printf("recall memory 2: held for memory_hold (40 s), then released\n");
   auto *b = fresh();
   CHECK(b->recall_memory(2), "recall refused");
-  run_to(5000);
-  CHECK(g_frames.size() == 10, "expected 10 frames and no release, got %zu", g_frames.size());
-  for (auto &f : g_frames)
-    CHECK(f.word() == KEY_MEMORY_2, "word %x", f.word());
+  run_to(45000);
+  int keys = 0, zeros = 0;
+  int64_t last_key = 0;
+  for (auto &f : g_frames) {
+    if (f.word() == KEY_MEMORY_2) {
+      keys++;
+      last_key = f.t_ms;
+    }
+    zeros += f.word() == 0;
+    CHECK(f.word() == KEY_MEMORY_2 || f.word() == 0, "stray word 0x%08x", f.word());
+  }
+  CHECK(keys == 400 && zeros == 4, "keys %d zeros %d", keys, zeros);
+  CHECK(last_key == 39900, "last key at %lld", (long long) last_key);
+  CHECK(max_gap(g_frames) == 100, "max gap %lld", (long long) max_gap(g_frames));
+  if (g_frames.size() == 404)
+    CHECK(g_frames[400].t_ms == 40000 && g_frames[403].t_ms == 40300, "release at 40000..40300");
+  // Plain frame of memory 2: 04 02 00 00 20 00.
+  std::vector<uint8_t> m2{0x04, 0x02, 0x00, 0x00, 0x20, 0x00};
+  CHECK(!g_frames.empty() && g_frames[0].bytes == m2, "memory 2 bytes");
   CHECK(!b->recall_memory(5), "slot 5 accepted");
+  CHECK(!b->recall_memory(0), "slot 0 accepted");
+
+  std::printf("recall_memory(slot, hold_s): explicit hold, 0 = default, capped at 60 s\n");
+  b = fresh();
+  b->set_memory_hold(40000);
+  CHECK(b->recall_memory(1, 5), "recall 5 s refused");
+  run_to(10000);
+  int k1 = 0;
+  for (auto &f : g_frames)
+    k1 += f.word() == KEY_MEMORY_1;
+  CHECK(k1 == 50 && g_frames.size() == 54, "5 s hold: keys %d frames %zu", k1, g_frames.size());
+  g_frames.clear();
+  b->recall_memory(4, 600);
+  run_to(80000);
+  int k4 = 0;
+  for (auto &f : g_frames)
+    k4 += f.word() == KEY_MEMORY_4;
+  CHECK(k4 == 600, "capped hold: keys %d", k4);
+  b = fresh();
+  b->set_memory_hold(12000);
+  b->recall_memory(1);
+  run_to(20000);
+  int kd = 0;
+  for (auto &f : g_frames)
+    kd += f.word() == KEY_MEMORY_1;
+  CHECK(kd == 120, "memory_hold 12 s: keys %d", kd);
+
+  std::printf("Snore (slot 3) uses the same held path\n");
+  b = fresh();
+  b->recall_memory(3, 2);
+  run_to(5000);
+  CHECK(g_frames.size() == 24 && g_frames[0].word() == KEY_MEMORY_3 && g_frames[19].word() == KEY_MEMORY_3 &&
+            g_frames[20].word() == 0,
+        "snore frames %zu", g_frames.size());
+}
+
+static void test_recall_preempted() {
+  std::printf("stop cuts a held recall at once\n");
+  auto *b = fresh();
+  b->recall_memory(1);
+  run_to(5050);
+  b->stop();
+  run_to(9000);
+  auto after = frames_between(5050, 9000);
+  CHECK(after.size() == 5, "stop key + 4 zeros, got %zu", after.size());
+  if (after.size() == 5) {
+    CHECK(after[0].word() == KEY_CU170_STOP && after[0].t_ms == 5050, "stop key first");
+    for (int i = 1; i < 5; i++)
+      CHECK(after[i].word() == 0 && after[i].t_ms == 5050 + i * 100, "zero %d", i);
+  }
+
+  std::printf("a move pre-empts a held recall: release first\n");
+  b = fresh();
+  b->recall_memory(2);
+  run_to(3050);
+  b->move("feet", false, 500);
+  run_to(6000);
+  auto fs = frames_between(3050, 6000);
+  CHECK(fs.size() == 13, "4 zeros + 5 move + 4 zeros, got %zu", fs.size());
+  if (fs.size() == 13) {
+    for (int i = 0; i < 4; i++)
+      CHECK(fs[i].word() == 0 && fs[i].t_ms == 3050 + i * 100, "release %d", i);
+    for (int i = 4; i < 9; i++)
+      CHECK(fs[i].word() == KEY_FEET_DOWN, "move frame %d 0x%08x", i, fs[i].word());
+  }
+  for (auto &f : g_frames)
+    CHECK(!(f.word() & KEY_MEMORY_2) || f.t_ms < 3050, "memory key after the move");
+
+  std::printf("another recall pre-empts a held recall\n");
+  b = fresh();
+  b->recall_memory(1);
+  run_to(2050);
+  b->recall_memory(4, 1);
+  run_to(5000);
+  fs = frames_between(2050, 5000);
+  CHECK(fs.size() == 18, "4 zeros + 10 + 4 zeros, got %zu", fs.size());
+  if (fs.size() == 18) {
+    CHECK(fs[0].word() == 0 && fs[3].word() == 0 && fs[4].word() == KEY_MEMORY_4 && fs[13].word() == KEY_MEMORY_4 &&
+              fs[14].word() == 0,
+          "sequence");
+  }
+  for (auto &f : fs)
+    CHECK(f.word() != KEY_MEMORY_1, "old memory key after the new recall");
 }
 
 static void test_recall_after_move() {
@@ -331,12 +429,12 @@ static void test_recall_after_move() {
   auto *b = fresh();
   b->move("head", true, 5000);
   run_to(350);
-  b->recall_memory(1);
+  b->recall_memory(1, 1);
   run_to(3000);
   auto fs = frames_between(350, 3000);
-  CHECK(fs.size() == 14, "4 zeros + 10 recall frames, got %zu", fs.size());
+  CHECK(fs.size() == 18, "4 zeros + 10 recall frames + 4 zeros, got %zu", fs.size());
   for (size_t i = 0; i < fs.size(); i++)
-    CHECK(fs[i].word() == (i < 4 ? 0u : KEY_MEMORY_1), "frame %zu word %x", i, fs[i].word());
+    CHECK(fs[i].word() == ((i >= 4 && i < 14) ? KEY_MEMORY_1 : 0u), "frame %zu word %x", i, fs[i].word());
 }
 
 static void test_store() {
@@ -600,65 +698,223 @@ static void test_status_request() {
 }
 
 static void test_light_set() {
-  std::printf("light_set follows the reported state\n");
+  std::printf("light_set: reported off -> on sends the toggle (hardware sequence)\n");
   auto *b = fresh();
-  CHECK(b->light_state() == -1, "state known before any report");
-  // Unknown: refused; the base is asked for its status instead (zeros, no toggle).
-  CHECK(!b->light_set(true), "light_set accepted while unknown");
+  b->notify(0x00000000);  // the base reports the light off
   run_to(1000);
-  CHECK(g_frames.size() == 4, "status request frames %zu", g_frames.size());
-  for (auto &f : g_frames)
-    CHECK(f.word() == 0, "light key sent while unknown");
+  g_frames.clear();
+  CHECK(b->light_set(true), "light_set(true) refused");
+  run_to(2000);
+  check_tap(g_frames, 1000, KEY_LIGHT, "light on from reported off");
 
-  b->notify(0x00000000);  // light off
-  CHECK(b->light_state() == 0, "state %d", b->light_state());
+  std::printf("light_set after a stale toggle confirmation timeout still decides from the report\n");
+  b = fresh();
+  b->notify(0x00000000);
+  b->light_toggle();  // in flight to on
+  run_to(500);
+  b->notify(0x00000000);  // receipts with the old state only; no confirmation
+  run_to(4000);
+  b->loop();  // confirmation window over
+  CHECK(b->light_state() == 0, "last report dropped: %d", b->light_state());
+  g_frames.clear();
+  CHECK(b->light_set(true), "light_set(true) refused");
+  run_to(5000);
+  check_tap(g_frames, 4000, KEY_LIGHT, "toggle after an unconfirmed one");
+
+  std::printf("light_set follows the reported state\n");
+  b = fresh();
+  b->notify(0x00000000);
   g_frames.clear();
   CHECK(b->light_set(false), "light_set(false) when off");
-  run_to(2000);
+  run_to(1000);
   CHECK(g_frames.empty(), "toggled although already off");
-
   CHECK(b->light_set(true), "light_set(true) refused");
-  run_to(3000);
-  check_tap(g_frames, 2000, KEY_LIGHT, "light on");
-  // Waiting for confirmation: a repeat must not toggle it back off.
+  run_to(2000);
+  check_tap(g_frames, 1000, KEY_LIGHT, "light on");
+  // In flight: a repeat must not toggle it back off, even after the old-state receipt.
   g_frames.clear();
   CHECK(b->light_set(true), "repeat refused");
-  b->notify(0x00000000);  // the receipt carries the old state
+  b->notify(0x00000000);
   CHECK(b->light_set(true), "repeat after receipt refused");
-  run_to(3500);
+  run_to(2500);
   CHECK(g_frames.empty(), "toggled twice");
   b->notify(STATUS_LIGHT_MASK | STATUS_SLEEP_TIMER_MASK);  // the new state
   CHECK(b->light_state() == 1, "state %d", b->light_state());
-  b->loop();
-  run_to(6000);
-  b->loop();
-  CHECK(b->light_state() == 1, "confirmed state dropped");
   CHECK(b->light_set(true), "light_set(true) when on");
-  run_to(7000);
+  run_to(3000);
   CHECK(g_frames.empty(), "toggled although already on");
-
-  // light_toggle with a known state also waits for the new one.
-  CHECK(b->light_toggle(), "toggle refused");
-  CHECK(b->light_set(false), "light_set(false) after toggle refused");
-  run_to(8000);
-  CHECK(g_frames.size() == 5 && g_frames[0].word() == KEY_LIGHT, "toggle frames %zu", g_frames.size());
-
-  std::printf("unconfirmed toggle leaves the state unknown\n");
-  b->notify(0x00000000);
+  CHECK(b->light_set(false), "light_set(false) refused");
+  run_to(4000);
+  check_tap(g_frames, 3000, KEY_LIGHT, "light off");
+  // Changing its mind while a toggle is in flight toggles back.
   g_frames.clear();
-  CHECK(b->light_set(true), "light_set(true) refused");
-  run_to(10000);
-  b->loop();
-  CHECK(b->light_state() == 0, "state changed before the timeout");
-  run_to(11100);
-  b->loop();
-  CHECK(b->light_state() == -1, "state %d after 3 s without confirmation", b->light_state());
+  CHECK(b->light_set(true), "light_set(true) during the off toggle");
+  run_to(5000);
+  check_tap(g_frames, 4000, KEY_LIGHT, "toggle back");
+
+  std::printf("unknown state: ask the base, wait for its report, then decide\n");
+  b = fresh();
+  CHECK(b->light_state() == -1, "state known before any report");
+  CHECK(b->light_set(true), "light_set refused while unknown");
+  run_to(250);
+  CHECK(g_frames.size() == 3, "status request frames %zu", g_frames.size());
+  for (auto &f : g_frames)
+    CHECK(f.word() == 0, "light key sent before the report");
+  b->notify(0x00000000);  // reply: off -> toggle now (after the request's zeros)
+  run_to(2000);
+  bool toggled = false;
+  for (auto &f : g_frames)
+    toggled |= f.word() == KEY_LIGHT;
+  CHECK(toggled, "no toggle after the report");
+  b = fresh();
+  CHECK(b->light_set(false), "light_set(false) refused while unknown");
+  b->notify(0x00000000);  // reply: already off
+  run_to(2000);
+  for (auto &f : g_frames)
+    CHECK(f.word() != KEY_LIGHT, "toggled although the report said off");
+  b = fresh();
+  CHECK(b->light_set(true), "light_set refused while unknown");
+  run_to(1600);
+  b->loop();  // no report in time: gives up
+  b->notify(0x00000000);
+  run_to(3000);
+  for (auto &f : g_frames)
+    CHECK(f.word() != KEY_LIGHT, "toggled after giving up");
 
   std::printf("link loss forgets the light state\n");
   b->notify(STATUS_LIGHT_MASK);
   b->drop_link();
   CHECK(b->light_state() == -1, "state kept across the link drop");
   CHECK(!b->light_set(false), "light_set accepted without a link");
+}
+
+static bool near(float a, float b) { return a - b < 0.002f && b - a < 0.002f; }
+
+static TestBed *fresh_tracked() {
+  auto *b = fresh();
+  b->set_travel(MOTOR_HEAD, 34000, 36000);
+  b->set_travel(MOTOR_FEET, 20500, 17500);
+  b->set_travel(MOTOR_PILLOW, 12500, 9000);
+  b->set_travel(MOTOR_LUMBAR, 13000, 9500);
+  for (int m = 0; m < MOTOR_COUNT; m++)
+    b->restore_estimate(static_cast<Motor>(m), 0.0f, true);
+  return b;
+}
+
+static void test_estimates() {
+  std::printf("estimates follow the move action\n");
+  auto *b = fresh_tracked();
+  CHECK(b->estimates_valid(), "not valid after restore");
+  b->move("head", true, 13900);
+  run_to(5000);
+  auto e = b->get_estimate(MOTOR_HEAD);
+  CHECK(e.direction == 1 && near(e.position, 5000.0f / 34000), "live head %.4f dir %d", e.position, e.direction);
+  run_to(20000);
+  e = b->get_estimate(MOTOR_HEAD);
+  CHECK(e.direction == 0 && near(e.position, 13900.0f / 34000), "head after 13.9 s up %.4f", e.position);
+  CHECK(b->get_estimate(MOTOR_FEET).position == 0.0f, "feet moved");
+
+  std::printf("stop_motor and stop count the actual elapsed time\n");
+  b = fresh_tracked();
+  b->move("feet", true, 20000);
+  b->move("lumbar", true, 20000);
+  run_to(4100);
+  b->stop_motor("feet");  // feet ran 0..4100
+  run_to(6550);
+  b->stop();  // lumbar ran 0..6550
+  run_to(9000);
+  CHECK(near(b->get_estimate(MOTOR_FEET).position, 4100.0f / 20500), "feet %.4f",
+        b->get_estimate(MOTOR_FEET).position);
+  CHECK(near(b->get_estimate(MOTOR_LUMBAR).position, 6550.0f / 13000), "lumbar %.4f",
+        b->get_estimate(MOTOR_LUMBAR).position);
+  // Down from there, then a reversal.
+  b->move("feet", false, 2000);
+  run_to(12000);
+  CHECK(near(b->get_estimate(MOTOR_FEET).position, 4100.0f / 20500 - 2000.0f / 17500), "feet after down %.4f",
+        b->get_estimate(MOTOR_FEET).position);
+  CHECK(b->get_estimate(MOTOR_FEET).valid, "feet not valid");
+
+  std::printf("a run past full travel clamps and makes the estimate reliable\n");
+  b = fresh_tracked();
+  b->restore_estimate(MOTOR_PILLOW, 0.3f, false);
+  CHECK(!b->estimates_valid(), "valid with an unknown motor");
+  b->move("pillow", true, 13000);
+  run_to(15000);
+  e = b->get_estimate(MOTOR_PILLOW);
+  CHECK(e.valid && e.position == 1.0f, "pillow %.4f valid %d", e.position, e.valid);
+
+  std::printf("flat drives every estimate down and resets them after flat_reset_min\n");
+  b = fresh_tracked();
+  b->restore_estimate(MOTOR_HEAD, 0.8f, false);
+  b->restore_estimate(MOTOR_FEET, 0.5f, true);
+  b->flat(10);
+  run_to(5000);
+  e = b->get_estimate(MOTOR_FEET);
+  CHECK(e.direction == -1 && near(e.position, 0.5f - 5000.0f / 17500), "feet during flat %.4f", e.position);
+  run_to(12000);
+  b->loop();
+  CHECK(near(b->get_estimate(MOTOR_HEAD).position, 0.8f - 10000.0f / 36000), "head after 10 s flat %.4f",
+        b->get_estimate(MOTOR_HEAD).position);
+  CHECK(!b->get_estimate(MOTOR_HEAD).valid, "short flat made head reliable");
+  CHECK(b->get_estimate(MOTOR_FEET).position == 0.0f, "feet not at 0 after 10 s");
+  b->restore_estimate(MOTOR_HEAD, 0.8f, false);
+  b->flat(45);
+  run_to(60000);
+  b->loop();
+  for (int m = 0; m < MOTOR_COUNT; m++) {
+    e = b->get_estimate(static_cast<Motor>(m));
+    CHECK(e.position == 0.0f && e.valid, "motor %d after 45 s flat: %.4f valid %d", m, e.position, e.valid);
+  }
+  CHECK(b->estimates_valid(), "not valid after a full flat");
+
+  std::printf("a recall freezes the estimates and marks them unreliable\n");
+  b = fresh_tracked();
+  b->move("head", true, 3400);
+  run_to(5000);
+  b->recall_memory(1, 5);
+  run_to(12000);
+  e = b->get_estimate(MOTOR_HEAD);
+  CHECK(!e.valid && near(e.position, 0.1f) && e.direction == 0, "head after recall %.4f valid %d", e.position,
+        e.valid);
+  CHECK(!b->estimates_valid(), "valid after a recall");
+  CHECK(!b->get_estimate(MOTOR_LUMBAR).valid, "lumbar valid after a recall");
+
+  std::printf("massage, light and store do not move the estimates\n");
+  b = fresh_tracked();
+  b->restore_estimate(MOTOR_HEAD, 0.5f, true);
+  b->massage("toggle");
+  run_to(1000);
+  b->light_toggle();
+  run_to(2000);
+  b->store_memory(1);
+  run_to(10000);
+  e = b->get_estimate(MOTOR_HEAD);
+  CHECK(e.position == 0.5f && e.valid, "head %.4f valid %d", e.position, e.valid);
+
+  std::printf("link loss ends a run at the CU170 watchdog\n");
+  b = fresh_tracked();
+  b->move("head", false, 10000);
+  b->restore_estimate(MOTOR_HEAD, 1.0f, true);
+  run_to(3050);  // last frame at 3000
+  b->drop_link();
+  run_to(5000);
+  e = b->get_estimate(MOTOR_HEAD);
+  CHECK(e.direction == 0 && near(e.position, 1.0f - 3050.0f / 36000), "head after link loss %.4f", e.position);
+
+  std::printf("active covers keys, programs and the release burst\n");
+  b = fresh_tracked();
+  CHECK(!b->is_active(), "active when idle");
+  b->move("head", true, 300);
+  CHECK(b->is_active(), "not active while moving");
+  run_to(500);
+  CHECK(b->is_active(), "not active during the release");
+  run_to(1000);
+  CHECK(!b->is_active(), "active after the release");
+  b->recall_memory(2, 2);
+  run_to(1500);
+  CHECK(b->is_active(), "not active during a recall hold");
+  run_to(3500);
+  CHECK(!b->is_active(), "active after the recall");
 }
 
 int main(int argc, char **argv) {
@@ -670,6 +926,7 @@ int main(int argc, char **argv) {
   test_reversal();
   test_renewal();
   test_recall();
+  test_recall_preempted();
   test_recall_after_move();
   test_store();
   test_flat();
@@ -683,6 +940,7 @@ int main(int argc, char **argv) {
   test_massage_never_mixed();
   test_status_request();
   test_light_set();
+  test_estimates();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   if (g_failures && g_verbose)
     dump();

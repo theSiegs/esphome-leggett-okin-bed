@@ -66,14 +66,15 @@ static constexpr uint32_t KEY_MASSAGE_MODE = 0x10000000;       // massage_wave_s
 static constexpr uint32_t STATUS_LIGHT_MASK = 0x00020000;
 static constexpr uint32_t STATUS_ALARM_MASK = 0x00400000;        // CU170_ALARM_MASK
 static constexpr uint32_t STATUS_SLEEP_TIMER_MASK = 0x00800000;  // CU170_SLEEP_MASK
-// light_set: how long to wait for the status notification that confirms a toggle
-// (integration LIGHT_STATE_TIMEOUT_S).
+// light_set: how long a sent toggle counts as in flight (integration
+// LIGHT_STATE_TIMEOUT_S), and how long an unknown state waits for a report.
 static constexpr uint32_t LIGHT_CONFIRM_MS = 3000;
+static constexpr uint32_t LIGHT_STATUS_WAIT_MS = 1500;
+// The CU170 stops a motor this long after the last frame that carried its key.
+static constexpr uint32_t CU170_WATCHDOG_MS = 217;
 
 // Timing from the integration's Prodigy CE profile.
 static constexpr uint32_t RELEASE_SPACING_MS = 100;  // LEGGETT_HOLD release_ms
-static constexpr uint32_t RECALL_FRAMES = 10;        // recall Tap(repeats=10, repeat_ms=100)
-static constexpr uint32_t RECALL_SPACING_MS = 100;
 static constexpr uint32_t TAP_HOLD_MS = 100;  // tap: one write, one 100 ms interval, then release
 static constexpr uint32_t STORE_ARM_MS = 5000;  // LEGGETT_STORE_HOLD_MS
 static constexpr uint32_t STORE_SLOT_MS = 2000;
@@ -127,6 +128,15 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   void set_pairing_window(uint32_t ms) { this->pairing_window_ms_ = ms; }
   void set_gap_warning(uint32_t ms) { this->gap_warning_ms_ = ms; }
   void set_log_frames(bool v) { this->log_frames_ = v; }
+  void set_memory_hold(uint32_t ms) { this->memory_hold_ms_ = ms; }
+  void set_flat_reset_min(uint32_t ms) { this->flat_reset_ms_ = ms; }
+  /// Full travel times of one motor (estimate covers). 0 = not tracked.
+  void set_travel(Motor m, uint32_t up_ms, uint32_t down_ms) {
+    if (m < MOTOR_COUNT) {
+      this->travel_up_ms_[m] = up_ms;
+      this->travel_down_ms_[m] = down_ms;
+    }
+  }
 #ifdef USE_SENSOR
   void set_max_frame_gap_sensor(sensor::Sensor *s) { this->max_gap_sensor_ = s; }
   void set_late_frames_sensor(sensor::Sensor *s) { this->late_frames_sensor_ = s; }
@@ -137,6 +147,8 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   void set_light_binary_sensor(binary_sensor::BinarySensor *s) { this->light_sensor_ = s; }
   void set_alarm_binary_sensor(binary_sensor::BinarySensor *s) { this->alarm_sensor_ = s; }
   void set_sleep_timer_binary_sensor(binary_sensor::BinarySensor *s) { this->sleep_timer_sensor_ = s; }
+  void set_active_binary_sensor(binary_sensor::BinarySensor *s) { this->active_sensor_ = s; }
+  void set_estimates_valid_binary_sensor(binary_sensor::BinarySensor *s) { this->estimates_valid_sensor_ = s; }
 #endif
   void add_on_flat_complete_callback(std::function<void(uint32_t)> &&cb) {
     this->flat_complete_callback_.add(std::move(cb));
@@ -157,17 +169,19 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   void stop();
   /// Hold FLAT for duration_s (capped at max_hold), then release.
   bool flat(uint32_t duration_s);
-  /// One-shot recall burst; the box completes the move itself. Slot 3 is Snore.
+  /// Hold the memory key for memory_hold (CU170 boxes in hold-required preset
+  /// mode drive toward the stored position only while it is held), then
+  /// release. Slot 3 is Snore. Pre-empted by stop, a move or another program.
   bool recall_memory(int slot);
+  bool recall_memory(int slot, uint32_t hold_s);
   /// Hold STORE 5 s, then the slot key 2 s, then release. Slot 3 (Snore) is fixed.
   bool store_memory(int slot);
   /// Tap the light key: one hold interval, then the release burst.
   bool light_toggle();
-  /// Toggle the light only if the reported state differs from `on`. Refused
-  /// while the state is unknown (it then asks the box for its status).
+  /// Toggle the light only if the last reported state differs from `on`. If no
+  /// state was reported on this link yet, ask the box and decide on its reply.
   bool light_set(bool on);
-  /// Last reported light state: 1 on, 0 off, -1 unknown (no report on this link,
-  /// or a toggle that was not confirmed within LIGHT_CONFIRM_MS).
+  /// Last reported light state: 1 on, 0 off, -1 unknown (no report on this link).
   int8_t light_state() const { return this->light_state_; }
   /// Tap one massage key (one hold interval, then the release burst), like the
   /// integration. Controls: toggle, head_up, head_down, foot_up, foot_down, mode.
@@ -184,6 +198,21 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
 
   /// Look up a configured bed by its bed_number (for API actions). nullptr if none.
   static LeggettBed *get(int bed_number);
+
+  /// Position estimate of one motor from the frames actually sent: 0 = down
+  /// limit, 1 = up limit. direction: +1 up, -1 down, 0 idle. valid: false after
+  /// a recall (the box moved to an unknown stored position) or when not
+  /// restored, until a run long enough to reach a limit or a full Flat.
+  struct Estimate {
+    float position;
+    int8_t direction;
+    bool valid;
+  };
+  Estimate get_estimate(Motor m);
+  void restore_estimate(Motor m, float position, bool valid);
+  bool estimates_valid();
+  /// Anything on the wire or queued (keys, programs, release burst).
+  bool is_active();
 
   static bool parse_motor(const std::string &name, Motor *out);
   static bool parse_massage(const std::string &name, MassageControl *out);
@@ -224,7 +253,11 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   bool check_can_command_(const char *what);
   bool tap_(uint32_t word, const char *what);
   void request_status_();  // idle zero frames: the CU170 answers with its status
-  int8_t light_expected_() const { return this->light_pending_ >= 0 ? this->light_pending_ : this->light_state_; }
+  void light_decide_(bool on);
+  void account_locked_(uint32_t word, int64_t now);
+  void close_run_locked_(uint8_t m, int64_t end);
+  void close_runs_after_loss_locked_(int64_t now);
+  bool active_locked_() const;
 
   bool is_bonded_() const;
   void on_link_ready_change_();
@@ -242,6 +275,10 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   uint32_t pairing_window_ms_{180000};
   uint32_t gap_warning_ms_{150};
   bool log_frames_{false};
+  uint32_t memory_hold_ms_{40000};
+  uint32_t flat_reset_ms_{45000};
+  uint32_t travel_up_ms_[MOTOR_COUNT]{};
+  uint32_t travel_down_ms_[MOTOR_COUNT]{};
 
   // link (written in the main loop, read by the timer task)
   std::atomic<bool> link_ready_{false};
@@ -273,6 +310,12 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   bool streaming_{false};         // a non-zero word went out since the last release
   int64_t flat_started_us_{0};
 
+  // position estimates (guarded by lock_)
+  float est_pos_[MOTOR_COUNT]{};
+  bool est_valid_[MOTOR_COUNT]{};
+  int8_t run_dir_[MOTOR_COUNT]{};
+  int64_t run_start_us_[MOTOR_COUNT]{};
+
   // diagnostics (written by the timer task, published by loop())
   bool session_active_{false};
   int64_t last_frame_us_{0};
@@ -292,6 +335,10 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   int8_t light_state_{-1};
   int8_t light_pending_{-1};  // toggle sent, waiting for this state
   uint32_t light_pending_until_{0};
+  int8_t light_wanted_{-1};   // light_set waiting for a first report
+  uint32_t light_wanted_until_{0};
+  int8_t active_published_{-1};
+  int8_t valid_published_{-1};
   CallbackManager<void(uint32_t)> flat_complete_callback_;
   CallbackManager<void()> holds_cleared_callback_;
 
@@ -305,6 +352,8 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   binary_sensor::BinarySensor *light_sensor_{nullptr};
   binary_sensor::BinarySensor *alarm_sensor_{nullptr};
   binary_sensor::BinarySensor *sleep_timer_sensor_{nullptr};
+  binary_sensor::BinarySensor *active_sensor_{nullptr};
+  binary_sensor::BinarySensor *estimates_valid_sensor_{nullptr};
 #endif
 
   static std::vector<LeggettBed *> registry_;

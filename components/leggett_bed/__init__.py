@@ -15,6 +15,7 @@ from esphome.const import (
     CONF_TRIGGER_ID,
     DEVICE_CLASS_CONNECTIVITY,
     DEVICE_CLASS_LIGHT,
+    DEVICE_CLASS_MOVING,
     ENTITY_CATEGORY_DIAGNOSTIC,
     STATE_CLASS_MEASUREMENT,
     UNIT_MILLISECOND,
@@ -42,6 +43,10 @@ CONF_ENCRYPTED = "encrypted"
 CONF_LIGHT = "light"
 CONF_ALARM = "alarm"
 CONF_SLEEP_TIMER = "sleep_timer"
+CONF_ACTIVE = "active"
+CONF_ESTIMATES_VALID = "estimates_valid"
+CONF_MEMORY_HOLD = "memory_hold"
+CONF_FLAT_RESET_MIN = "flat_reset_min"
 CONF_ON_FLAT_COMPLETE = "on_flat_complete"
 CONF_ON_HOLDS_CLEARED = "on_holds_cleared"
 
@@ -85,6 +90,13 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_PAIRING_WINDOW, default="180s"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_GAP_WARNING, default="150ms"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_LOG_FRAMES, default=False): cv.boolean,
+            # Hold-required presets: how long recall_memory holds the memory key.
+            cv.Optional(CONF_MEMORY_HOLD, default="40s"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(min=cv.TimePeriod(seconds=1), max=cv.TimePeriod(seconds=60)),
+            ),
+            # A Flat that ran at least this long resets every estimate to 0.
+            cv.Optional(CONF_FLAT_RESET_MIN, default="45s"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_MAX_FRAME_GAP): sensor.sensor_schema(
                 unit_of_measurement=UNIT_MILLISECOND,
                 accuracy_decimals=1,
@@ -112,6 +124,12 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_ALARM): binary_sensor.binary_sensor_schema(icon="mdi:alarm"),
             cv.Optional(CONF_SLEEP_TIMER): binary_sensor.binary_sensor_schema(
                 icon="mdi:timer-outline"
+            ),
+            cv.Optional(CONF_ACTIVE): binary_sensor.binary_sensor_schema(
+                device_class=DEVICE_CLASS_MOVING, icon="mdi:bed"
+            ),
+            cv.Optional(CONF_ESTIMATES_VALID): binary_sensor.binary_sensor_schema(
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC, icon="mdi:map-marker-check"
             ),
             cv.Optional(CONF_ON_FLAT_COMPLETE): automation.validate_automation(
                 {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(FlatCompleteTrigger)}
@@ -141,6 +159,8 @@ async def to_code(config):
     cg.add(var.set_pairing_window(config[CONF_PAIRING_WINDOW].total_milliseconds))
     cg.add(var.set_gap_warning(config[CONF_GAP_WARNING].total_milliseconds))
     cg.add(var.set_log_frames(config[CONF_LOG_FRAMES]))
+    cg.add(var.set_memory_hold(config[CONF_MEMORY_HOLD].total_milliseconds))
+    cg.add(var.set_flat_reset_min(config[CONF_FLAT_RESET_MIN].total_milliseconds))
 
     if conf := config.get(CONF_MAX_FRAME_GAP):
         cg.add(var.set_max_frame_gap_sensor(await sensor.new_sensor(conf)))
@@ -156,6 +176,10 @@ async def to_code(config):
         cg.add(var.set_alarm_binary_sensor(await binary_sensor.new_binary_sensor(conf)))
     if conf := config.get(CONF_SLEEP_TIMER):
         cg.add(var.set_sleep_timer_binary_sensor(await binary_sensor.new_binary_sensor(conf)))
+    if conf := config.get(CONF_ACTIVE):
+        cg.add(var.set_active_binary_sensor(await binary_sensor.new_binary_sensor(conf)))
+    if conf := config.get(CONF_ESTIMATES_VALID):
+        cg.add(var.set_estimates_valid_binary_sensor(await binary_sensor.new_binary_sensor(conf)))
 
     for conf in config.get(CONF_ON_FLAT_COMPLETE, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)

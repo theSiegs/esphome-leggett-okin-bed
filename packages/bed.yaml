@@ -1,7 +1,8 @@
 # One Leggett & Platt base (CU170 receiver). Included once per bed from
 # bed-controller.yaml with the vars `n` (bed number) and `mac`.
 #
-# Travel times and margins come from the substitutions in bed-controller.yaml.
+# Travel times, margins and hold times come from the substitutions in
+# bed-controller.yaml.
 
 ble_client:
   - id: bed${n}_client
@@ -19,6 +20,8 @@ leggett_bed:
     refresh_interval: ${refresh_interval}
     gap_warning: ${gap_warning}
     log_frames: ${log_frames}
+    memory_hold: ${memory_hold_s}s
+    flat_reset_min: ${flat_reset_min_s}s
     max_frame_gap:
       name: "Bed ${n} max frame gap (last move)"
     late_frames:
@@ -33,24 +36,14 @@ leggett_bed:
       name: "Bed ${n} alarm"
     sleep_timer:
       name: "Bed ${n} sleep timer"
-    # Stop, flat, recall, store or a dropped link ended the cover-started
-    # holds: freeze the estimates where they are.
-    on_holds_cleared:
-      - cover.stop: bed${n}_head
-      - cover.stop: bed${n}_feet
-      - cover.stop: bed${n}_pillow
-      - cover.stop: bed${n}_lumbar
-    # A long Flat that ran to the end leaves every motor at its lower limit.
-    on_flat_complete:
-      - if:
-          condition:
-            lambda: "return duration_ms >= ${flat_reset_min_s} * 1000;"
-          then:
-            - lambda: |-
-                for (auto *c : {id(bed${n}_head), id(bed${n}_feet), id(bed${n}_pillow), id(bed${n}_lumbar)}) {
-                  c->position = cover::COVER_CLOSED;
-                  c->publish_state();
-                }
+    # On while anything is sent: a move, Flat, a recall hold, a store, a tap,
+    # or the release burst after it. Scripts can wait for it to go off.
+    active:
+      name: "Bed ${n} active"
+    # Off after a memory recall (the base moved to a stored position the
+    # estimates do not know) until a Flat or a full run puts each motor at a limit.
+    estimates_valid:
+      name: "Bed ${n} estimates reliable"
 
 binary_sensor:
   - platform: template
@@ -170,55 +163,41 @@ button:
     on_press:
       - lambda: id(bed${n}).massage(leggett_bed::MASSAGE_MODE);
 
-# Time-based position ESTIMATES (no position feedback exists). Open = up,
-# close = down. A full open/close holds for the measured travel plus a margin
-# and lets the motor reach its limit; a partial target is stopped by the cover.
+# Position ESTIMATES (no position feedback exists). Open = up, close = down.
+# The engine times every run of each motor from the frames it sends (move
+# action, covers, stop, stop_motor, Flat, link loss), so these follow all of
+# them. A full open/close holds for the measured travel plus a margin and lets
+# the motor reach its limit; a partial target is a timed move.
 cover:
-  - platform: time_based
+  - platform: leggett_bed
+    leggett_bed_id: bed${n}
     id: bed${n}_head
     name: "Bed ${n} head (estimate)"
-    has_built_in_endstop: true
-    open_duration: ${head_up_s}s
-    close_duration: ${head_down_s}s
-    open_action:
-      - lambda: "id(bed${n}).move(leggett_bed::MOTOR_HEAD, true, uint32_t(${head_up_s} * 1000 + ${endstop_margin_ms}));"
-    close_action:
-      - lambda: "id(bed${n}).move(leggett_bed::MOTOR_HEAD, false, uint32_t(${head_down_s} * 1000 + ${endstop_margin_ms}));"
-    stop_action:
-      - lambda: "id(bed${n}).stop_motor(leggett_bed::MOTOR_HEAD);"
-  - platform: time_based
+    motor: head
+    up_duration: ${head_up_s}s
+    down_duration: ${head_down_s}s
+    endstop_margin: ${endstop_margin_ms}ms
+  - platform: leggett_bed
+    leggett_bed_id: bed${n}
     id: bed${n}_feet
     name: "Bed ${n} feet (estimate)"
-    has_built_in_endstop: true
-    open_duration: ${feet_up_s}s
-    close_duration: ${feet_down_s}s
-    open_action:
-      - lambda: "id(bed${n}).move(leggett_bed::MOTOR_FEET, true, uint32_t(${feet_up_s} * 1000 + ${endstop_margin_ms}));"
-    close_action:
-      - lambda: "id(bed${n}).move(leggett_bed::MOTOR_FEET, false, uint32_t(${feet_down_s} * 1000 + ${endstop_margin_ms}));"
-    stop_action:
-      - lambda: "id(bed${n}).stop_motor(leggett_bed::MOTOR_FEET);"
-  - platform: time_based
+    motor: feet
+    up_duration: ${feet_up_s}s
+    down_duration: ${feet_down_s}s
+    endstop_margin: ${endstop_margin_ms}ms
+  - platform: leggett_bed
+    leggett_bed_id: bed${n}
     id: bed${n}_pillow
     name: "Bed ${n} pillow tilt (estimate)"
-    has_built_in_endstop: true
-    open_duration: ${pillow_up_s}s
-    close_duration: ${pillow_down_s}s
-    open_action:
-      - lambda: "id(bed${n}).move(leggett_bed::MOTOR_PILLOW, true, uint32_t(${pillow_up_s} * 1000 + ${endstop_margin_ms}));"
-    close_action:
-      - lambda: "id(bed${n}).move(leggett_bed::MOTOR_PILLOW, false, uint32_t(${pillow_down_s} * 1000 + ${endstop_margin_ms}));"
-    stop_action:
-      - lambda: "id(bed${n}).stop_motor(leggett_bed::MOTOR_PILLOW);"
-  - platform: time_based
+    motor: pillow
+    up_duration: ${pillow_up_s}s
+    down_duration: ${pillow_down_s}s
+    endstop_margin: ${endstop_margin_ms}ms
+  - platform: leggett_bed
+    leggett_bed_id: bed${n}
     id: bed${n}_lumbar
     name: "Bed ${n} lumbar (estimate)"
-    has_built_in_endstop: true
-    open_duration: ${lumbar_up_s}s
-    close_duration: ${lumbar_down_s}s
-    open_action:
-      - lambda: "id(bed${n}).move(leggett_bed::MOTOR_LUMBAR, true, uint32_t(${lumbar_up_s} * 1000 + ${endstop_margin_ms}));"
-    close_action:
-      - lambda: "id(bed${n}).move(leggett_bed::MOTOR_LUMBAR, false, uint32_t(${lumbar_down_s} * 1000 + ${endstop_margin_ms}));"
-    stop_action:
-      - lambda: "id(bed${n}).stop_motor(leggett_bed::MOTOR_LUMBAR);"
+    motor: lumbar
+    up_duration: ${lumbar_up_s}s
+    down_duration: ${lumbar_down_s}s
+    endstop_margin: ${endstop_margin_ms}ms

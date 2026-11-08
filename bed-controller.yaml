@@ -5,7 +5,6 @@
 substitutions:
   name: bed-controller
   friendly_name: Bed controller
-  area: Bedroom
   board: esp32dev
 
   # Frame cadence. The CU170 stops a motor ~217 ms after the last frame.
@@ -33,7 +32,6 @@ substitutions:
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
-  area: ${area}
 
 esp32:
   board: esp32dev

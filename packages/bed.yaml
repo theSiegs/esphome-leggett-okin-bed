@@ -22,6 +22,8 @@ leggett_bed:
     log_frames: ${log_frames}
     memory_hold: ${memory_hold_s}s
     flat_reset_min: ${flat_reset_min_s}s
+    base_mode: ${base_mode}
+    tap_press: ${tap_press_ms}ms
     max_frame_gap:
       name: "Bed ${n} max frame gap (last move)"
     late_frames:
@@ -37,13 +39,28 @@ leggett_bed:
     sleep_timer:
       name: "Bed ${n} sleep timer"
     # On while anything is sent: a move, Flat, a recall hold, a store, a tap,
-    # or the release burst after it. Scripts can wait for it to go off.
+    # or the release burst after it. In tap mode a Flat or recall keeps running
+    # on the base after this goes off; it does not mean "the bed has stopped".
     active:
       name: "Bed ${n} active"
     # Off after a memory recall (the base moved to a stored position the
     # estimates do not know) until a Flat or a full run puts each motor at a limit.
     estimates_valid:
       name: "Bed ${n} estimates reliable"
+    # The base's preset mode as last switched or assumed (stored in flash).
+    tap_mode:
+      name: "Bed ${n} tap mode"
+    # Every closed run of a motor key (move, cover, jog), with its actual
+    # length; HA uses it for position bookkeeping and calibration.
+    on_run_complete:
+      - homeassistant.event:
+          event: esphome.bed_run
+          data:
+            bed: !lambda return std::string("${n}");
+            motor: !lambda return motor;
+            dir: !lambda return dir;
+            ms: !lambda return std::to_string(ms);
+            cause: !lambda return cause;
 
 binary_sensor:
   - platform: template
@@ -106,6 +123,12 @@ button:
     icon: mdi:bed
     on_press:
       - lambda: id(bed${n}).flat(${flat_default_s});
+  # Fallback: Flat held for flat_default_s whatever the base mode.
+  - platform: template
+    name: "Bed ${n} flat (long hold)"
+    icon: mdi:bed-outline
+    on_press:
+      - lambda: id(bed${n}).flat_hold(${flat_default_s});
   - platform: template
     name: "Bed ${n} light toggle"
     icon: mdi:lightbulb

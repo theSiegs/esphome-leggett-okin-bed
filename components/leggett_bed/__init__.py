@@ -49,6 +49,10 @@ CONF_MEMORY_HOLD = "memory_hold"
 CONF_FLAT_RESET_MIN = "flat_reset_min"
 CONF_ON_FLAT_COMPLETE = "on_flat_complete"
 CONF_ON_HOLDS_CLEARED = "on_holds_cleared"
+CONF_ON_RUN_COMPLETE = "on_run_complete"
+CONF_BASE_MODE = "base_mode"
+CONF_TAP_PRESS = "tap_press"
+CONF_TAP_MODE = "tap_mode"
 
 leggett_bed_ns = cg.esphome_ns.namespace("leggett_bed")
 LeggettBed = leggett_bed_ns.class_("LeggettBed", cg.Component, ble_client.BLEClientNode)
@@ -60,6 +64,13 @@ FlatCompleteTrigger = leggett_bed_ns.class_(
 HoldsClearedTrigger = leggett_bed_ns.class_(
     "HoldsClearedTrigger", automation.Trigger.template()
 )
+
+RunCompleteTrigger = leggett_bed_ns.class_(
+    "RunCompleteTrigger",
+    automation.Trigger.template(cg.std_string, cg.std_string, cg.uint32, cg.std_string),
+)
+
+BASE_MODES = {"hold": False, "tap": True}
 
 FRAME_FORMATS = {
     "auto": FrameFormat.AUTO,
@@ -97,6 +108,14 @@ CONFIG_SCHEMA = (
             ),
             # A Flat that ran at least this long resets every estimate to 0.
             cv.Optional(CONF_FLAT_RESET_MIN, default="45s"): cv.positive_time_period_milliseconds,
+            # Preset mode of the base when nothing is stored yet; the live value
+            # (set_base_mode / assume_base_mode) is kept in flash.
+            cv.Optional(CONF_BASE_MODE, default="hold"): cv.enum(BASE_MODES, lower=True),
+            # Tap mode: how long Flat and memory keys are pressed.
+            cv.Optional(CONF_TAP_PRESS, default="1000ms"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(min=cv.TimePeriod(milliseconds=200), max=cv.TimePeriod(milliseconds=2000)),
+            ),
             cv.Optional(CONF_MAX_FRAME_GAP): sensor.sensor_schema(
                 unit_of_measurement=UNIT_MILLISECOND,
                 accuracy_decimals=1,
@@ -131,6 +150,12 @@ CONFIG_SCHEMA = (
             cv.Optional(CONF_ESTIMATES_VALID): binary_sensor.binary_sensor_schema(
                 entity_category=ENTITY_CATEGORY_DIAGNOSTIC, icon="mdi:map-marker-check"
             ),
+            cv.Optional(CONF_TAP_MODE): binary_sensor.binary_sensor_schema(
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC, icon="mdi:gesture-tap-button"
+            ),
+            cv.Optional(CONF_ON_RUN_COMPLETE): automation.validate_automation(
+                {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(RunCompleteTrigger)}
+            ),
             cv.Optional(CONF_ON_FLAT_COMPLETE): automation.validate_automation(
                 {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(FlatCompleteTrigger)}
             ),
@@ -161,6 +186,8 @@ async def to_code(config):
     cg.add(var.set_log_frames(config[CONF_LOG_FRAMES]))
     cg.add(var.set_memory_hold(config[CONF_MEMORY_HOLD].total_milliseconds))
     cg.add(var.set_flat_reset_min(config[CONF_FLAT_RESET_MIN].total_milliseconds))
+    cg.add(var.set_initial_tap_mode(config[CONF_BASE_MODE]))
+    cg.add(var.set_tap_press(config[CONF_TAP_PRESS].total_milliseconds))
 
     if conf := config.get(CONF_MAX_FRAME_GAP):
         cg.add(var.set_max_frame_gap_sensor(await sensor.new_sensor(conf)))
@@ -180,6 +207,8 @@ async def to_code(config):
         cg.add(var.set_active_binary_sensor(await binary_sensor.new_binary_sensor(conf)))
     if conf := config.get(CONF_ESTIMATES_VALID):
         cg.add(var.set_estimates_valid_binary_sensor(await binary_sensor.new_binary_sensor(conf)))
+    if conf := config.get(CONF_TAP_MODE):
+        cg.add(var.set_tap_mode_binary_sensor(await binary_sensor.new_binary_sensor(conf)))
 
     for conf in config.get(CONF_ON_FLAT_COMPLETE, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
@@ -187,6 +216,13 @@ async def to_code(config):
     for conf in config.get(CONF_ON_HOLDS_CLEARED, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
         await automation.build_automation(trigger, [], conf)
+    for conf in config.get(CONF_ON_RUN_COMPLETE, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(
+            trigger,
+            [(cg.std_string, "motor"), (cg.std_string, "dir"), (cg.uint32, "ms"), (cg.std_string, "cause")],
+            conf,
+        )
 
     # The frame stream runs in the esp_timer task; give it room for logging.
     add_idf_sdkconfig_option("CONFIG_ESP_TIMER_TASK_STACK_SIZE", 6144)

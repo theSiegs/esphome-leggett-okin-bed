@@ -10,6 +10,7 @@
 
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
+#include "esphome/core/preferences.h"
 #include "esphome/components/ble_client/ble_client.h"
 #include "esphome/components/esp32_ble_tracker/esp32_ble_tracker.h"
 #ifdef USE_SENSOR
@@ -61,6 +62,16 @@ static constexpr uint32_t KEY_MASSAGE_HEAD_UP = 0x00000800;
 static constexpr uint32_t KEY_MASSAGE_HEAD_DOWN = 0x00800000;
 static constexpr uint32_t KEY_MASSAGE_FOOT_DOWN = 0x01000000;
 static constexpr uint32_t KEY_MASSAGE_MODE = 0x10000000;       // massage_wave_step
+// Base mode switches (hardware-verified, CU170): held ~6 s, the base beeps and
+// flashes its light (the light bit toggles in the status reports) and keeps the
+// new mode across power cuts. Tap = press-and-release presets (a short Flat or
+// memory press runs to completion); hold = presets move only while held.
+static constexpr uint32_t KEY_MODE_TAP = KEY_MASSAGE_HEAD_DOWN | KEY_MASSAGE_FOOT_DOWN;  // 0x01800000
+static constexpr uint32_t KEY_MODE_HOLD = KEY_FLAT | KEY_MEMORY_STORE;                    // 0x08010000
+// 6000 ms was not always enough on hardware; the acknowledgement starts ~5 s in.
+static constexpr uint32_t MODE_SWITCH_MS = 6500;
+// Light-bit changes during the mode hold that count as the base's acknowledgement.
+static constexpr uint32_t MODE_ACK_FLIPS = 2;
 
 // CU170 status receipt bit for the under-bed light (integration: CU170_LIGHT_MASK).
 static constexpr uint32_t STATUS_LIGHT_MASK = 0x00020000;
@@ -83,6 +94,9 @@ enum Motor : uint8_t { MOTOR_HEAD = 0, MOTOR_FEET, MOTOR_PILLOW, MOTOR_LUMBAR, M
 
 enum class FrameFormat : uint8_t { AUTO = 0, PLAIN, ENVELOPE };
 
+/// Why a motor run ended (run report, on_run_complete).
+enum RunCause : uint8_t { CAUSE_DEADLINE = 0, CAUSE_STOP_MOTOR, CAUSE_STOP, CAUSE_PREEMPT, CAUSE_LINK, CAUSE_COUNT };
+
 enum MassageControl : uint8_t {
   MASSAGE_TOGGLE = 0,
   MASSAGE_HEAD_UP,
@@ -103,6 +117,12 @@ class FlatCompleteTrigger : public Trigger<uint32_t> {
 class HoldsClearedTrigger : public Trigger<> {
  public:
   explicit HoldsClearedTrigger(LeggettBed *parent);
+};
+
+/// motor, dir ("up"/"down"), ms (first frame with the key to the first without), cause.
+class RunCompleteTrigger : public Trigger<std::string, std::string, uint32_t, std::string> {
+ public:
+  explicit RunCompleteTrigger(LeggettBed *parent);
 };
 
 class LeggettBed : public Component, public ble_client::BLEClientNode {
@@ -130,6 +150,10 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   void set_log_frames(bool v) { this->log_frames_ = v; }
   void set_memory_hold(uint32_t ms) { this->memory_hold_ms_ = ms; }
   void set_flat_reset_min(uint32_t ms) { this->flat_reset_ms_ = ms; }
+  /// Initial base mode when nothing is stored yet (true = tap).
+  void set_initial_tap_mode(bool tap) { this->initial_tap_ = tap; }
+  /// Tap mode: how long Flat and memory keys are pressed (200-2000 ms).
+  void set_tap_press(uint32_t ms) { this->tap_press_ms_ = ms; }
   /// Full travel times of one motor (estimate covers). 0 = not tracked.
   void set_travel(Motor m, uint32_t up_ms, uint32_t down_ms) {
     if (m < MOTOR_COUNT) {
@@ -149,7 +173,12 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   void set_sleep_timer_binary_sensor(binary_sensor::BinarySensor *s) { this->sleep_timer_sensor_ = s; }
   void set_active_binary_sensor(binary_sensor::BinarySensor *s) { this->active_sensor_ = s; }
   void set_estimates_valid_binary_sensor(binary_sensor::BinarySensor *s) { this->estimates_valid_sensor_ = s; }
+  void set_tap_mode_binary_sensor(binary_sensor::BinarySensor *s) { this->tap_mode_sensor_ = s; }
 #endif
+  /// Fired (main loop) once per closed motor run of a motor key (not Flat).
+  void add_on_run_complete_callback(std::function<void(std::string, std::string, uint32_t, std::string)> &&cb) {
+    this->run_complete_callback_.add(std::move(cb));
+  }
   void add_on_flat_complete_callback(std::function<void(uint32_t)> &&cb) {
     this->flat_complete_callback_.add(std::move(cb));
   }
@@ -167,8 +196,33 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   void stop_motor(Motor motor);
   /// Clear everything now, send the CU170 stop key (if enabled), then the release burst.
   void stop();
-  /// Hold FLAT for duration_s (capped at max_hold), then release.
+  /// Flat. Hold mode: hold FLAT for duration_s (capped at max_hold), then
+  /// release. Tap mode: press FLAT for tap_press, then release; the base runs
+  /// Flat to completion on its own and duration_s is ignored.
   bool flat(uint32_t duration_s);
+  /// Hold FLAT for duration_s whatever the base mode (fallback that works in
+  /// either mode: in tap mode the first second starts Flat, the rest is held).
+  bool flat_hold(uint32_t duration_s);
+  /// Switch the base's preset mode: hold the mode key for MODE_SWITCH_MS, then
+  /// release. The flag changes only if the hold ran to the end and the base
+  /// acknowledged it (light flashing in the status reports).
+  bool set_base_mode(bool tap);
+  /// Set the flag without sending anything (base already switched).
+  void assume_base_mode(bool tap);
+  bool tap_mode() const { return this->tap_mode_.load(); }
+  /// Overwrite position estimates (0-1; negative = leave that motor) and their
+  /// validity. Motors that are running are left alone. Clears flat_pending.
+  void set_estimates(const float pos[MOTOR_COUNT], bool valid);
+  /// Every motor at 0 and reliable (after HA saw a tap Flat finish).
+  void confirm_flat();
+  /// Every motor unreliable (after HA detected handset or app use).
+  void invalidate_estimates();
+  /// Change the length of a running move: deadline = first frame + total_ms
+  /// (capped at max_hold); drops the key now if that is already past.
+  bool move_retime(const std::string &motor, uint32_t total_ms);
+  bool move_retime(Motor motor, uint32_t total_ms);
+  /// A tap Flat was sent and HA has not confirmed it yet.
+  bool flat_pending();
   /// Diagnostic: hold an arbitrary key word for duration_ms (capped at
   /// max_hold), then release. Used to try base-level combos such as the
   /// press-and-hold / press-and-release mode switches. Marks every estimate
@@ -230,19 +284,28 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
     uint16_t frames{0};       // burst step: this many frames ...
     uint32_t spacing_us{0};   // ... this far apart
   };
-  enum class ProgramKind : uint8_t { NONE, FLAT, RECALL, STORE, TAP, STOP_KEY };
+  enum class ProgramKind : uint8_t { NONE, FLAT, RECALL, STORE, TAP, STOP_KEY, MODE };
   struct Program {
     ProgramKind kind{ProgramKind::NONE};
     Step steps[2];
     uint8_t step_count{0};
     bool release_after{true};
+    bool tap{false};  // FLAT/RECALL as a tap-mode press (the base finishes on its own)
   };
   struct HeldKey {
     uint32_t key{0};            // 0 = not held
     uint32_t duration_us{0};    // requested hold, counted from its first frame
     int64_t deadline_us{0};     // 0 = not on the wire yet
     int64_t not_before_us{0};   // reversal gap: leave one frame without this motor
+    int64_t first_us{0};        // first frame with this key (move_retime)
   };
+  struct RunReport {
+    uint8_t motor;
+    int8_t dir;
+    uint32_t ms;
+    uint8_t cause;
+  };
+  static constexpr uint8_t RUN_QUEUE = 16;
 
   static void timer_cb_(void *arg);
   void tick_();                                     // takes the lock
@@ -262,6 +325,9 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   void account_locked_(uint32_t word, int64_t now);
   void close_run_locked_(uint8_t m, int64_t end);
   void close_runs_after_loss_locked_(int64_t now);
+  bool motor_running_locked_(uint8_t m) const;
+  void publish_tap_mode_();
+  void store_tap_mode_(bool tap);
   bool active_locked_() const;
 
   bool is_bonded_() const;
@@ -284,6 +350,18 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   uint32_t flat_reset_ms_{45000};
   uint32_t travel_up_ms_[MOTOR_COUNT]{};
   uint32_t travel_down_ms_[MOTOR_COUNT]{};
+  bool initial_tap_{false};
+  uint32_t tap_press_ms_{1000};
+
+  // base mode (flag read by the commands; switch tracked in the main loop)
+  std::atomic<bool> tap_mode_{false};
+  ESPPreferenceObject mode_pref_;
+  std::atomic<bool> mode_switching_{false};  // a mode hold is queued or on the wire
+  bool mode_target_tap_{false};
+  uint32_t mode_ack_flips_{0};
+  int8_t mode_last_light_{-1};
+  std::atomic<int8_t> mode_done_{-1};  // set by the timer task when the hold ran to the end
+  int8_t tap_published_{-1};
 
   // link (written in the main loop, read by the timer task)
   std::atomic<bool> link_ready_{false};
@@ -324,6 +402,12 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   bool est_valid_[MOTOR_COUNT]{};
   int8_t run_dir_[MOTOR_COUNT]{};
   int64_t run_start_us_[MOTOR_COUNT]{};
+  bool run_flat_[MOTOR_COUNT]{};  // run driven by a held Flat (not reported)
+  uint8_t end_cause_[MOTOR_COUNT]{CAUSE_PREEMPT, CAUSE_PREEMPT, CAUSE_PREEMPT, CAUSE_PREEMPT};
+  bool flat_pending_{false};  // tap Flat sent, HA has not confirmed it
+  RunReport run_queue_[RUN_QUEUE]{};
+  uint8_t run_queue_len_{0};
+  uint32_t run_queue_dropped_{0};
 
   // diagnostics (written by the timer task, published by loop())
   bool session_active_{false};
@@ -350,6 +434,7 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   int8_t valid_published_{-1};
   CallbackManager<void(uint32_t)> flat_complete_callback_;
   CallbackManager<void()> holds_cleared_callback_;
+  CallbackManager<void(std::string, std::string, uint32_t, std::string)> run_complete_callback_;
 
 #ifdef USE_SENSOR
   sensor::Sensor *max_gap_sensor_{nullptr};
@@ -363,6 +448,7 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   binary_sensor::BinarySensor *sleep_timer_sensor_{nullptr};
   binary_sensor::BinarySensor *active_sensor_{nullptr};
   binary_sensor::BinarySensor *estimates_valid_sensor_{nullptr};
+  binary_sensor::BinarySensor *tap_mode_sensor_{nullptr};
 #endif
 
   static std::vector<LeggettBed *> registry_;
@@ -374,6 +460,12 @@ inline FlatCompleteTrigger::FlatCompleteTrigger(LeggettBed *parent) {
 
 inline HoldsClearedTrigger::HoldsClearedTrigger(LeggettBed *parent) {
   parent->add_on_holds_cleared_callback([this]() { this->trigger(); });
+}
+
+inline RunCompleteTrigger::RunCompleteTrigger(LeggettBed *parent) {
+  parent->add_on_run_complete_callback([this](std::string motor, std::string dir, uint32_t ms, std::string cause) {
+    this->trigger(motor, dir, ms, cause);
+  });
 }
 
 }  // namespace esphome::leggett_bed

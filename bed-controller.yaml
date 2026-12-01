@@ -30,8 +30,14 @@ substitutions:
   # Memory recall holds the memory key this long (hold-required presets); the
   # box stops at the stored position on its own. Worst-case travel is ~36 s.
   memory_hold_s: "40"
-  # Flat is a held key; the head needs ~45 s to be sure it is flat.
+  # Flat is a held key; the head needs ~45 s to be sure it is flat. In tap
+  # mode the Flat action is a short press instead and this is not used, except
+  # by flat_hold and the "flat (long hold)" button, the fallback for either mode.
   flat_default_s: "45"
+  # Base preset mode before anything is stored (set_base_mode/assume_base_mode
+  # keep the live value in flash), and the tap-mode press length.
+  base_mode: hold
+  tap_press_ms: "1000"
   # A Flat that ran at least this long resets the estimate covers to 0.
   flat_reset_min_s: "45"
 
@@ -95,7 +101,8 @@ api:
         - lambda: |-
             auto *b = leggett_bed::LeggettBed::get(bed);
             if (b != nullptr) b->stop();
-    # flat(bed): hold Flat for flat_default_s (45 s).
+    # flat(bed): hold mode: hold Flat for flat_default_s (45 s). Tap mode: a
+    # 1 s press; the base runs Flat to completion (HA watches the plug for the end).
     - action: flat
       variables:
         bed: int
@@ -103,7 +110,8 @@ api:
         - lambda: |-
             auto *b = leggett_bed::LeggettBed::get(bed);
             if (b != nullptr) b->flat(${flat_default_s});
-    # flat_for(bed, duration_s): hold Flat for duration_s (max 60 s).
+    # flat_for(bed, duration_s): hold Flat for duration_s (max 60 s). Tap mode:
+    # the same 1 s press as flat; duration_s is ignored.
     - action: flat_for
       variables:
         bed: int
@@ -112,6 +120,94 @@ api:
         - lambda: |-
             auto *b = leggett_bed::LeggettBed::get(bed);
             if (b != nullptr) b->flat(duration_s > 0 ? uint32_t(duration_s) : ${flat_default_s});
+    # flat_hold(bed, duration_s): hold Flat for duration_s (0 = flat_default_s)
+    # whatever the base mode. Fallback that works in hold and tap mode.
+    - action: flat_hold
+      variables:
+        bed: int
+        duration_s: int
+      then:
+        - lambda: |-
+            auto *b = leggett_bed::LeggettBed::get(bed);
+            if (b != nullptr) b->flat_hold(duration_s > 0 ? uint32_t(duration_s) : ${flat_default_s});
+    # set_base_mode(bed, mode tap|hold): hold the base's mode key 6.5 s (it
+    # beeps and flashes its light); the flag changes when the base acknowledged it.
+    - action: set_base_mode
+      variables:
+        bed: int
+        mode: string
+      then:
+        - lambda: |-
+            auto *b = leggett_bed::LeggettBed::get(bed);
+            if (b == nullptr) return;
+            std::string m = str_lower_case(mode);
+            if (m != "tap" && m != "hold") {
+              ESP_LOGW("bed", "set_base_mode: mode must be tap or hold, got '%s'", mode.c_str());
+              return;
+            }
+            b->set_base_mode(m == "tap");
+    # assume_base_mode(bed, mode tap|hold): set the flag only (nothing is sent).
+    - action: assume_base_mode
+      variables:
+        bed: int
+        mode: string
+      then:
+        - lambda: |-
+            auto *b = leggett_bed::LeggettBed::get(bed);
+            if (b == nullptr) return;
+            std::string m = str_lower_case(mode);
+            if (m != "tap" && m != "hold") {
+              ESP_LOGW("bed", "assume_base_mode: mode must be tap or hold, got '%s'", mode.c_str());
+              return;
+            }
+            b->assume_base_mode(m == "tap");
+    # set_estimates(bed, head, feet, lumbar, pillow 0-100 or -1 = leave, valid):
+    # HA pushes its tracked positions into the estimate covers (mirror).
+    - action: set_estimates
+      variables:
+        bed: int
+        head: int
+        feet: int
+        lumbar: int
+        pillow: int
+        valid: bool
+      then:
+        - lambda: |-
+            auto *b = leggett_bed::LeggettBed::get(bed);
+            if (b == nullptr) return;
+            float p[leggett_bed::MOTOR_COUNT];
+            p[leggett_bed::MOTOR_HEAD] = head < 0 ? -1.0f : head / 100.0f;
+            p[leggett_bed::MOTOR_FEET] = feet < 0 ? -1.0f : feet / 100.0f;
+            p[leggett_bed::MOTOR_LUMBAR] = lumbar < 0 ? -1.0f : lumbar / 100.0f;
+            p[leggett_bed::MOTOR_PILLOW] = pillow < 0 ? -1.0f : pillow / 100.0f;
+            b->set_estimates(p, valid);
+    # confirm_flat(bed): every estimate 0 and reliable (HA saw a tap Flat end).
+    - action: confirm_flat
+      variables:
+        bed: int
+      then:
+        - lambda: |-
+            auto *b = leggett_bed::LeggettBed::get(bed);
+            if (b != nullptr) b->confirm_flat();
+    # invalidate_estimates(bed): every estimate unreliable (handset/app use).
+    - action: invalidate_estimates
+      variables:
+        bed: int
+      then:
+        - lambda: |-
+            auto *b = leggett_bed::LeggettBed::get(bed);
+            if (b != nullptr) b->invalidate_estimates();
+    # move_retime(bed, motor, total_ms): a running move now ends total_ms after
+    # its first frame (released at once if that is past). No effect if idle.
+    - action: move_retime
+      variables:
+        bed: int
+        motor: string
+        total_ms: int
+      then:
+        - lambda: |-
+            auto *b = leggett_bed::LeggettBed::get(bed);
+            if (b != nullptr && total_ms >= 0) b->move_retime(motor, uint32_t(total_ms));
     # hold_key(bed, key, duration_ms): DIAGNOSTIC. Hold an arbitrary CU170 key
     # word (decimal int) for duration_ms (max 60 s), then release. For trying
     # base-level combos (e.g. the press-and-hold / press-and-release mode switch).
@@ -125,7 +221,7 @@ api:
             auto *b = leggett_bed::LeggettBed::get(bed);
             if (b != nullptr) b->hold_key(uint32_t(key), duration_ms > 0 ? uint32_t(duration_ms) : 0u);
     # recall_memory(bed, slot 1-4; 3 is the factory Snore position): holds the
-    # memory key for memory_hold_s (40 s), then releases. Returns at once; the
+    # memory key for memory_hold_s (40 s), then releases (tap mode: a 1 s press). Returns at once; the
     # "Bed N active" sensor is on while the hold runs. stop pre-empts it.
     - action: recall_memory
       variables:
@@ -136,7 +232,7 @@ api:
             auto *b = leggett_bed::LeggettBed::get(bed);
             if (b != nullptr) b->recall_memory(slot);
     # recall_memory_for(bed, slot, hold_s): the same with an explicit hold
-    # (1-60 s; 0 = memory_hold_s).
+    # (1-60 s; 0 = memory_hold_s). Tap mode: a 1 s press, hold_s is ignored.
     - action: recall_memory_for
       variables:
         bed: int

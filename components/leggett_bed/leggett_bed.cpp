@@ -41,8 +41,20 @@ static constexpr uint32_t MOTOR_KEYS[MOTOR_COUNT][2] = {
 // lifecycle
 // ---------------------------------------------------------------------------
 
+static const char *const CAUSE_NAMES[CAUSE_COUNT] = {"deadline", "stop_motor", "stop", "preempt", "link"};
+
 void LeggettBed::setup() {
   registry_.push_back(this);
+  // Base mode: the stored value wins over the configured initial value.
+  this->mode_pref_ = global_preferences->make_preference<uint8_t>(0x4C424D00UL + this->bed_number_);
+  uint8_t stored = 0xFF;
+  bool tap = this->initial_tap_;
+  if (this->mode_pref_.load(&stored) && stored <= 1)
+    tap = stored == 1;
+  this->tap_mode_.store(tap);
+  ESP_LOGI(TAG, "[bed %u] Base mode: %s (%s)", this->bed_number_, tap ? "tap" : "hold",
+           stored <= 1 ? "stored" : "configured");
+  this->publish_tap_mode_();
   esp_timer_create_args_t args{};
   args.callback = &LeggettBed::timer_cb_;
   args.arg = this;
@@ -71,13 +83,32 @@ void LeggettBed::dump_config() {
                 "  CU170 stop key: %s\n"
                 "  Require encryption: %s\n"
                 "  Gap warning: %" PRIu32 " ms\n"
-                "  Memory hold: %" PRIu32 " ms",
+                "  Memory hold: %" PRIu32 " ms\n"
+                "  Base mode: %s, tap press: %" PRIu32 " ms",
                 this->bed_number_,
                 this->frame_format_ == FrameFormat::AUTO    ? "auto"
                 : this->frame_format_ == FrameFormat::PLAIN ? "plain (revision 1)"
                                                             : "envelope (revision 0)",
                 this->refresh_ms_, this->release_frames_, this->max_hold_ms_, YESNO(this->use_stop_key_),
-                YESNO(this->require_encryption_), this->gap_warning_ms_, this->memory_hold_ms_);
+                YESNO(this->require_encryption_), this->gap_warning_ms_, this->memory_hold_ms_,
+                this->tap_mode_.load() ? "tap" : "hold", this->tap_press_ms_);
+}
+
+void LeggettBed::publish_tap_mode_() {
+#ifdef USE_BINARY_SENSOR
+  int8_t tap = this->tap_mode_.load() ? 1 : 0;
+  if (tap != this->tap_published_ && this->tap_mode_sensor_ != nullptr)
+    this->tap_mode_sensor_->publish_state(tap);
+  this->tap_published_ = tap;
+#endif
+}
+
+void LeggettBed::store_tap_mode_(bool tap) {
+  this->tap_mode_.store(tap);
+  uint8_t v = tap ? 1 : 0;
+  this->mode_pref_.save(&v);
+  global_preferences->sync();
+  this->publish_tap_mode_();
 }
 
 void LeggettBed::loop() {
@@ -107,6 +138,49 @@ void LeggettBed::loop() {
     }
     this->flat_complete_callback_.call(flat_ms);
   }
+  // Run reports, queued by the engine under the lock; callbacks outside it.
+  RunReport reports[RUN_QUEUE];
+  uint8_t n_reports = 0;
+  uint32_t dropped_reports = 0;
+  {
+    std::lock_guard<std::mutex> guard(this->lock_);
+    n_reports = this->run_queue_len_;
+    for (uint8_t i = 0; i < n_reports; i++)
+      reports[i] = this->run_queue_[i];
+    this->run_queue_len_ = 0;
+    dropped_reports = this->run_queue_dropped_;
+    this->run_queue_dropped_ = 0;
+  }
+  if (dropped_reports != 0)
+    ESP_LOGW(TAG, "[bed %u] %" PRIu32 " run report(s) dropped (queue full)", this->bed_number_, dropped_reports);
+  for (uint8_t i = 0; i < n_reports; i++) {
+    const RunReport &r = reports[i];
+    ESP_LOGI(TAG, "[bed %u] Run: %s %s %" PRIu32 " ms (%s)", this->bed_number_, MOTOR_NAMES[r.motor],
+             r.dir > 0 ? "up" : "down", r.ms, CAUSE_NAMES[r.cause]);
+    this->run_complete_callback_.call(MOTOR_NAMES[r.motor], r.dir > 0 ? "up" : "down", r.ms, CAUSE_NAMES[r.cause]);
+  }
+
+  // Base mode switch: the flag changes only after a full hold the base acknowledged.
+  int8_t mode_done = this->mode_done_.exchange(-1);
+  if (mode_done >= 0) {
+    bool tap = mode_done == 1;
+    this->mode_switching_.store(false);
+    if (this->mode_ack_flips_ >= MODE_ACK_FLIPS || this->status_handle_ == 0) {
+      ESP_LOGI(TAG, "[bed %u] Base mode switched to %s (acknowledged: %" PRIu32 " light flashes)", this->bed_number_,
+               tap ? "tap" : "hold", this->mode_ack_flips_);
+      this->store_tap_mode_(tap);
+    } else {
+      ESP_LOGW(TAG,
+               "[bed %u] Mode hold for %s ran to the end but the base did not acknowledge it (no light flashes); "
+               "flag left at %s. Try again, or use assume_base_mode if the base did switch.",
+               this->bed_number_, tap ? "tap" : "hold", this->tap_mode_.load() ? "tap" : "hold");
+    }
+  } else if (this->mode_switching_.load() && !this->is_active()) {
+    this->mode_switching_.store(false);
+    ESP_LOGW(TAG, "[bed %u] Mode switch to %s interrupted; flag left at %s", this->bed_number_,
+             this->mode_target_tap_ ? "tap" : "hold", this->tap_mode_.load() ? "tap" : "hold");
+  }
+
   uint32_t errs = this->write_errors_.exchange(0);
   if (errs != 0)
     ESP_LOGW(TAG, "[bed %u] %" PRIu32 " frame write(s) could not be queued", this->bed_number_, errs);
@@ -410,6 +484,15 @@ void LeggettBed::handle_status_notify_(const uint8_t *data, uint16_t len) {
     return;
   uint32_t mask = encode_uint32(data[2], data[3], data[4], data[5]);
   ESP_LOGV(TAG, "[bed %u] Status mask 0x%08" PRIx32, this->bed_number_, mask);
+  if (this->mode_switching_.load()) {
+    // The base acknowledges a mode switch by flashing its light; those reports
+    // say nothing about the light itself, so they are only counted.
+    int8_t light = (mask & STATUS_LIGHT_MASK) != 0 ? 1 : 0;
+    if (this->mode_last_light_ >= 0 && light != this->mode_last_light_)
+      this->mode_ack_flips_++;
+    this->mode_last_light_ = light;
+    return;
+  }
   // A toggle's receipt carries the old state, the next notification the new one;
   // both are processed (integration _handle_notification).
   this->light_state_ = (mask & STATUS_LIGHT_MASK) != 0 ? 1 : 0;
@@ -516,6 +599,7 @@ bool LeggettBed::move(Motor motor, bool up, uint32_t duration_ms) {
     if (this->program_.kind != ProgramKind::NONE)
       this->abort_program_locked_();
     this->program_pending_ = false;
+    this->flat_pending_ = false;
     HeldKey &h = this->held_[motor];
     if (h.key == key) {
       h.duration_us = duration_ms * 1000;
@@ -549,6 +633,7 @@ void LeggettBed::stop_motor(Motor motor) {
     if (this->held_[motor].key == 0)
       return;
     this->held_[motor] = HeldKey{};
+    this->end_cause_[motor] = CAUSE_STOP_MOTOR;
   }
   ESP_LOGD(TAG, "[bed %u] Stop %s", this->bed_number_, MOTOR_NAMES[motor]);
   this->kick_();
@@ -557,6 +642,13 @@ void LeggettBed::stop_motor(Motor motor) {
 void LeggettBed::stop() {
   ESP_LOGI(TAG, "[bed %u] Stop all", this->bed_number_);
   bool ready = this->link_ready_.load();
+  {
+    std::lock_guard<std::mutex> guard(this->lock_);
+    for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
+      if (this->held_[m].key != 0 || this->run_dir_[m] != 0)
+        this->end_cause_[m] = CAUSE_STOP;
+    }
+  }
   if (!ready) {
     {
       std::lock_guard<std::mutex> guard(this->lock_);
@@ -585,6 +677,25 @@ void LeggettBed::stop() {
 }
 
 bool LeggettBed::flat(uint32_t duration_s) {
+  if (!this->tap_mode_.load())
+    return this->flat_hold(duration_s);
+  if (!this->check_can_command_("flat"))
+    return false;
+  // Tap mode: a short press; the base runs Flat to completion on its own. The
+  // press is never longer than tap_press, so it cannot reach a long-press function.
+  Program p;
+  p.kind = ProgramKind::FLAT;
+  p.tap = true;
+  p.steps[0].word = KEY_FLAT;
+  p.steps[0].duration_us = this->tap_press_ms_ * 1000;
+  p.step_count = 1;
+  p.release_after = true;
+  ESP_LOGI(TAG, "[bed %u] Flat (tap mode: %" PRIu32 " ms press, the base finishes on its own)", this->bed_number_,
+           this->tap_press_ms_);
+  return this->run_program_(p);
+}
+
+bool LeggettBed::flat_hold(uint32_t duration_s) {
   if (!this->check_can_command_("flat"))
     return false;
   uint32_t ms = duration_s * 1000;
@@ -596,8 +707,118 @@ bool LeggettBed::flat(uint32_t duration_s) {
   p.steps[0].duration_us = ms * 1000;
   p.step_count = 1;
   p.release_after = true;
-  ESP_LOGI(TAG, "[bed %u] Flat for %" PRIu32 " ms", this->bed_number_, ms);
+  ESP_LOGI(TAG, "[bed %u] Flat held for %" PRIu32 " ms", this->bed_number_, ms);
   return this->run_program_(p);
+}
+
+bool LeggettBed::set_base_mode(bool tap) {
+  if (!this->check_can_command_("set_base_mode"))
+    return false;
+  Program p;
+  p.kind = ProgramKind::MODE;
+  p.steps[0].word = tap ? KEY_MODE_TAP : KEY_MODE_HOLD;
+  p.steps[0].duration_us = MODE_SWITCH_MS * 1000;
+  p.step_count = 1;
+  p.release_after = true;
+  ESP_LOGI(TAG, "[bed %u] Switching the base to %s mode: key 0x%08" PRIX32 " for %" PRIu32 " ms", this->bed_number_,
+           tap ? "tap" : "hold", p.steps[0].word, MODE_SWITCH_MS);
+  this->mode_target_tap_ = tap;
+  this->mode_ack_flips_ = 0;
+  this->mode_last_light_ = -1;
+  this->mode_done_.store(-1);
+  this->mode_switching_.store(true);
+  return this->run_program_(p);
+}
+
+void LeggettBed::assume_base_mode(bool tap) {
+  ESP_LOGI(TAG, "[bed %u] Base mode flag set to %s (nothing sent)", this->bed_number_, tap ? "tap" : "hold");
+  this->store_tap_mode_(tap);
+}
+
+bool LeggettBed::motor_running_locked_(uint8_t m) const {
+  return this->held_[m].key != 0 || this->run_dir_[m] != 0;
+}
+
+void LeggettBed::set_estimates(const float pos[MOTOR_COUNT], bool valid) {
+  {
+    std::lock_guard<std::mutex> guard(this->lock_);
+    this->flat_pending_ = false;
+    for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
+      if (pos[m] < 0.0f)
+        continue;
+      if (this->motor_running_locked_(m)) {
+        ESP_LOGW(TAG, "[bed %u] set_estimates: %s is running; left alone", this->bed_number_, MOTOR_NAMES[m]);
+        continue;
+      }
+      this->est_pos_[m] = pos[m] > 1.0f ? 1.0f : pos[m];
+      this->est_valid_[m] = valid;
+    }
+  }
+  ESP_LOGI(TAG, "[bed %u] Estimates set: head %.0f, feet %.0f, pillow %.0f, lumbar %.0f (%%, -1 = left), %s",
+           this->bed_number_, pos[MOTOR_HEAD] < 0 ? -1.0f : pos[MOTOR_HEAD] * 100,
+           pos[MOTOR_FEET] < 0 ? -1.0f : pos[MOTOR_FEET] * 100, pos[MOTOR_PILLOW] < 0 ? -1.0f : pos[MOTOR_PILLOW] * 100,
+           pos[MOTOR_LUMBAR] < 0 ? -1.0f : pos[MOTOR_LUMBAR] * 100, valid ? "reliable" : "not reliable");
+}
+
+void LeggettBed::confirm_flat() {
+  const float zeros[MOTOR_COUNT] = {0.0f, 0.0f, 0.0f, 0.0f};
+  ESP_LOGI(TAG, "[bed %u] Flat confirmed", this->bed_number_);
+  this->set_estimates(zeros, true);
+}
+
+void LeggettBed::invalidate_estimates() {
+  std::lock_guard<std::mutex> guard(this->lock_);
+  this->flat_pending_ = false;
+  for (uint8_t m = 0; m < MOTOR_COUNT; m++)
+    this->est_valid_[m] = false;
+  ESP_LOGI(TAG, "[bed %u] Estimates marked unreliable", this->bed_number_);
+}
+
+bool LeggettBed::flat_pending() {
+  std::lock_guard<std::mutex> guard(this->lock_);
+  return this->flat_pending_;
+}
+
+bool LeggettBed::move_retime(const std::string &motor, uint32_t total_ms) {
+  Motor m;
+  if (!parse_motor(motor, &m)) {
+    ESP_LOGW(TAG, "[bed %u] move_retime: unknown motor '%s'", this->bed_number_, motor.c_str());
+    return false;
+  }
+  return this->move_retime(m, total_ms);
+}
+
+bool LeggettBed::move_retime(Motor motor, uint32_t total_ms) {
+  if (motor >= MOTOR_COUNT)
+    return false;
+  if (total_ms > this->max_hold_ms_)
+    total_ms = this->max_hold_ms_;
+  bool dropped = false;
+  {
+    std::lock_guard<std::mutex> guard(this->lock_);
+    HeldKey &h = this->held_[motor];
+    if (h.key == 0) {
+      ESP_LOGD(TAG, "[bed %u] move_retime: %s is not held", this->bed_number_, MOTOR_NAMES[motor]);
+      return false;
+    }
+    int64_t now = esp_timer_get_time();
+    h.duration_us = total_ms * 1000;
+    if (h.deadline_us != 0) {
+      int64_t deadline = h.first_us + int64_t(total_ms) * 1000;
+      if (deadline <= now) {
+        h = HeldKey{};
+        this->end_cause_[motor] = CAUSE_DEADLINE;
+        dropped = true;
+      } else {
+        h.deadline_us = deadline;
+      }
+    }
+  }
+  ESP_LOGI(TAG, "[bed %u] Move %s retimed to %" PRIu32 " ms%s", this->bed_number_, MOTOR_NAMES[motor], total_ms,
+           dropped ? " (already past: released now)" : "");
+  if (dropped)
+    this->kick_();
+  return true;
 }
 
 bool LeggettBed::hold_key(uint32_t word, uint32_t duration_ms) {
@@ -655,13 +876,18 @@ bool LeggettBed::recall_memory(int slot, uint32_t hold_s) {
     ms = this->memory_hold_ms_;
   if (ms > this->max_hold_ms_)
     ms = this->max_hold_ms_;
+  bool tap = this->tap_mode_.load();
+  if (tap)
+    ms = this->tap_press_ms_;  // tap mode: a short press runs the preset to completion
   Program p;
   p.kind = ProgramKind::RECALL;
+  p.tap = tap;
   p.steps[0].word = key;
   p.steps[0].duration_us = ms * 1000;
   p.step_count = 1;
   p.release_after = true;
-  ESP_LOGI(TAG, "[bed %u] Recall memory %d (hold %" PRIu32 " ms)", this->bed_number_, slot, ms);
+  ESP_LOGI(TAG, "[bed %u] Recall memory %d (%s %" PRIu32 " ms)", this->bed_number_, slot, tap ? "tap mode: press" : "hold",
+           ms);
   return this->run_program_(p);
 }
 
@@ -798,10 +1024,23 @@ void LeggettBed::close_run_locked_(uint8_t m, int64_t end) {
   if (dir == 0)
     return;
   this->run_dir_[m] = 0;
+  uint8_t cause = this->end_cause_[m];
+  this->end_cause_[m] = CAUSE_PREEMPT;
+  int64_t elapsed_us = end - this->run_start_us_[m];
+  if (elapsed_us < 0)
+    elapsed_us = 0;
+  if (!this->run_flat_[m]) {
+    // Report the actual run of a motor key (HA bookkeeping and calibration).
+    if (this->run_queue_len_ < RUN_QUEUE) {
+      this->run_queue_[this->run_queue_len_++] = RunReport{m, dir, uint32_t(elapsed_us / 1000), cause};
+    } else {
+      this->run_queue_dropped_++;
+    }
+  }
+  this->run_flat_[m] = false;
   uint32_t travel_ms = dir > 0 ? this->travel_up_ms_[m] : this->travel_down_ms_[m];
   if (travel_ms == 0)
     return;
-  int64_t elapsed_us = end - this->run_start_us_[m];
   if (elapsed_us <= 0)
     return;
   if (elapsed_us >= int64_t(travel_ms) * 1000) {
@@ -815,8 +1054,14 @@ void LeggettBed::close_run_locked_(uint8_t m, int64_t end) {
 }
 
 void LeggettBed::account_locked_(uint32_t word, int64_t now) {
-  // Flat drives every motor down while it is held.
-  bool flat = (word & KEY_FLAT) != 0;
+  // A held Flat (hold-mode program) drives every motor down while it is held.
+  // Other programs (tap Flat, recall, store, mode switch, taps, hold_key) are
+  // not motor runs of ours: their motion is unknown and handled at program start.
+  bool flat = false;
+  if (this->program_.kind != ProgramKind::NONE) {
+    flat = this->program_.kind == ProgramKind::FLAT && !this->program_.tap && (word & KEY_FLAT) != 0;
+    word = 0;
+  }
   for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
     int8_t dir = 0;
     if (flat || (word & MOTOR_KEYS[m][0]))
@@ -830,6 +1075,7 @@ void LeggettBed::account_locked_(uint32_t word, int64_t now) {
     if (dir != 0) {
       this->run_dir_[m] = dir;
       this->run_start_us_[m] = now;
+      this->run_flat_[m] = flat;
     }
   }
 }
@@ -839,8 +1085,11 @@ void LeggettBed::close_runs_after_loss_locked_(int64_t now) {
   int64_t end = this->last_frame_us_ + int64_t(CU170_WATCHDOG_MS) * 1000;
   if (end > now)
     end = now;
-  for (uint8_t m = 0; m < MOTOR_COUNT; m++)
+  for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
+    if (this->run_dir_[m] != 0 && this->end_cause_[m] == CAUSE_PREEMPT)
+      this->end_cause_[m] = CAUSE_LINK;
     this->close_run_locked_(m, end);
+  }
 }
 
 LeggettBed::Estimate LeggettBed::get_estimate(Motor m) {
@@ -858,6 +1107,8 @@ LeggettBed::Estimate LeggettBed::get_estimate(Motor m) {
       float p = e.position + e.direction * float(elapsed_us) / (float(travel_ms) * 1000.0f);
       e.position = p < 0.0f ? 0.0f : p > 1.0f ? 1.0f : p;
     }
+  } else if (this->flat_pending_) {
+    e.direction = -1;  // a tap Flat is running on the base (cosmetic: the position is not advanced)
   }
   return e;
 }
@@ -920,6 +1171,7 @@ void LeggettBed::clear_all_locked_() {
   this->release_left_ = 0;
   this->release_blocking_ = false;
   this->streaming_ = false;
+  this->flat_pending_ = false;
 }
 
 void LeggettBed::abort_program_locked_() {
@@ -1052,9 +1304,12 @@ void LeggettBed::tick_locked_(int64_t now) {
   const int64_t slack = int64_t(this->refresh_ms_) * 500;  // half a tick
 
   // 1. Deadlines are enforced here, on the device, whatever Wi-Fi does.
-  for (auto &h : this->held_) {
-    if (h.key != 0 && h.deadline_us != 0 && now >= h.deadline_us)
+  for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
+    HeldKey &h = this->held_[m];
+    if (h.key != 0 && h.deadline_us != 0 && now >= h.deadline_us) {
       h = HeldKey{};
+      this->end_cause_[m] = CAUSE_DEADLINE;
+    }
   }
 
   // Up to a few state transitions per tick; exactly one frame at most.
@@ -1082,14 +1337,22 @@ void LeggettBed::tick_locked_(int64_t now) {
       this->step_deadline_us_ = 0;
       this->step_frames_sent_ = 0;
       this->step_next_send_us_ = 0;
+      this->flat_pending_ = false;
       if (this->program_.kind == ProgramKind::FLAT)
         this->flat_started_us_ = now;
-      if (this->program_.kind == ProgramKind::RECALL) {
-        // The box drives toward a stored position we do not know.
+      bool unknown_motion = this->program_.kind == ProgramKind::RECALL || this->program_.kind == ProgramKind::MODE ||
+                            (this->program_.kind == ProgramKind::FLAT && this->program_.tap);
+      if (unknown_motion) {
+        // Recall: the box drives toward a stored position we do not know. Tap
+        // Flat: it runs to the bottom on its own, and only HA (plug power) sees
+        // when it ends, so the estimates wait for confirm_flat. Mode switch:
+        // the effect of the key on the base is not tracked.
         for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
           this->close_run_locked_(m, now);
           this->est_valid_[m] = false;
         }
+        if (this->program_.kind == ProgramKind::FLAT)
+          this->flat_pending_ = true;
       }
     }
 
@@ -1112,9 +1375,13 @@ void LeggettBed::tick_locked_(int64_t now) {
         if (this->step_idx_ >= this->program_.step_count) {
           ProgramKind kind = this->program_.kind;
           bool release = this->program_.release_after;
+          bool tap = this->program_.tap;
+          uint32_t word = this->program_.steps[0].word;
           this->program_ = Program{};
-          if (kind == ProgramKind::FLAT)
+          if (kind == ProgramKind::FLAT && !tap)
             this->flat_done_ms_.store(uint32_t((now - this->flat_started_us_) / 1000));
+          if (kind == ProgramKind::MODE)
+            this->mode_done_.store(word == KEY_MODE_TAP ? 1 : 0);
           if (release) {
             this->streaming_ = true;  // step 6 sends the release burst
           } else {
@@ -1146,8 +1413,10 @@ void LeggettBed::tick_locked_(int64_t now) {
       any_held = true;
       if (now < h.not_before_us)
         continue;
-      if (h.deadline_us == 0)
+      if (h.deadline_us == 0) {
         h.deadline_us = now + h.duration_us;  // timed from its first frame
+        h.first_us = now;
+      }
       word |= h.key;
     }
     if (any_held) {

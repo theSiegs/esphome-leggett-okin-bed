@@ -138,6 +138,12 @@ struct TestBed : LeggettBed {
   }
   uint32_t last_flat_ms{0};
   int holds_cleared{0};
+  struct Run {
+    std::string motor, dir;
+    uint32_t ms;
+    std::string cause;
+  };
+  std::vector<Run> runs;
 };
 
 static int g_failures = 0;
@@ -159,7 +165,9 @@ static void dump() {
 }
 
 // Fresh, bonded, encrypted bed at t=0.
-static TestBed *fresh(uint32_t refresh_ms = 100, bool selector = true) {
+static TestBed *fresh(uint32_t refresh_ms = 100, bool selector = true, bool clear_nvs = true) {
+  if (clear_nvs)
+    fake_nvs().clear();
   for (auto *t : g_timers)
     t->period = 0;  // retire previous beds' timers
   g_now = 0;
@@ -170,6 +178,9 @@ static TestBed *fresh(uint32_t refresh_ms = 100, bool selector = true) {
   b->set_refresh_interval(refresh_ms);
   b->add_on_flat_complete_callback([b](uint32_t ms) { b->last_flat_ms = ms; });
   b->add_on_holds_cleared_callback([b]() { b->holds_cleared++; });
+  b->add_on_run_complete_callback([b](std::string motor, std::string dir, uint32_t ms, std::string cause) {
+    b->runs.push_back(TestBed::Run{motor, dir, ms, cause});
+  });
   b->setup();
   b->connect_and_discover();
   b->auth(true);
@@ -917,6 +928,395 @@ static void test_estimates() {
   CHECK(!b->is_active(), "active after the recall");
 }
 
+// ---- v1.3: tap mode, estimate actions, retime, run reports -------------------
+
+static int count_word(const std::vector<Frame> &fs, uint32_t w) {
+  int n = 0;
+  for (auto &f : fs)
+    n += f.word() == w;
+  return n;
+}
+
+// The key for `n` frames from t0, 100 ms apart, then exactly four zeros.
+static void check_press(const std::vector<Frame> &fs, int64_t t0, uint32_t key, int n, const char *what) {
+  CHECK(fs.size() == size_t(n + 4), "%s: frames %zu, expected %d", what, fs.size(), n + 4);
+  if (fs.size() != size_t(n + 4))
+    return;
+  for (int i = 0; i < n; i++)
+    CHECK(fs[i].word() == key && fs[i].t_ms == t0 + i * 100, "%s: key frame %d 0x%08x at %lld", what, i,
+          fs[i].word(), (long long) fs[i].t_ms);
+  for (int i = n; i < n + 4; i++)
+    CHECK(fs[i].word() == 0 && fs[i].t_ms == t0 + i * 100, "%s: zero %d at %lld", what, i, (long long) fs[i].t_ms);
+}
+
+static void test_tap_flat_and_recall() {
+  std::printf("tap mode: flat is a 1 s press whatever the duration asked\n");
+  auto *b = fresh();
+  CHECK(!b->tap_mode(), "tap mode by default");
+  b->assume_base_mode(true);
+  CHECK(b->tap_mode(), "assume_base_mode(tap) ignored");
+  CHECK(g_frames.empty(), "assume_base_mode sent frames");
+  run_to(1000);
+  CHECK(b->flat(45), "flat refused");
+  run_to(5000);
+  b->loop();
+  check_press(g_frames, 1000, KEY_FLAT, 10, "tap flat");
+  CHECK(b->last_flat_ms == 0, "on_flat_complete fired for a tap flat (%u)", b->last_flat_ms);
+  g_frames.clear();
+  CHECK(b->flat(1), "flat_for 1 refused");
+  run_to(8000);
+  check_press(g_frames, 5000, KEY_FLAT, 10, "tap flat_for 1");
+
+  std::printf("tap mode: recall is a 1 s press, hold_s ignored\n");
+  g_frames.clear();
+  CHECK(b->recall_memory(2), "recall refused");
+  run_to(12000);
+  check_press(g_frames, 8000, KEY_MEMORY_2, 10, "tap recall");
+  g_frames.clear();
+  CHECK(b->recall_memory(1, 30), "recall_for refused");
+  run_to(16000);
+  check_press(g_frames, 12000, KEY_MEMORY_1, 10, "tap recall_for 30");
+  g_frames.clear();
+  b->recall_memory(3);
+  run_to(20000);
+  check_press(g_frames, 16000, KEY_MEMORY_3, 10, "tap snore");
+
+  std::printf("tap_press option (300 ms)\n");
+  b = fresh();
+  b->set_tap_press(300);
+  b->assume_base_mode(true);
+  b->flat(45);
+  run_to(3000);
+  check_press(g_frames, 0, KEY_FLAT, 3, "300 ms press");
+
+  std::printf("flat_hold holds Flat in tap mode too (fallback)\n");
+  b = fresh();
+  b->assume_base_mode(true);
+  CHECK(b->flat_hold(45), "flat_hold refused");
+  run_to(50000);
+  b->loop();
+  CHECK(count_word(g_frames, KEY_FLAT) == 450 && count_word(g_frames, 0) == 4, "flat %d zeros %d",
+        count_word(g_frames, KEY_FLAT), count_word(g_frames, 0));
+  CHECK(b->last_flat_ms == 45000, "flat_hold completion %u", b->last_flat_ms);
+
+  std::printf("hold mode keeps the held flat and recall\n");
+  b = fresh();
+  b->flat(10);
+  run_to(15000);
+  CHECK(count_word(g_frames, KEY_FLAT) == 100, "hold-mode flat %d", count_word(g_frames, KEY_FLAT));
+  g_frames.clear();
+  b->recall_memory(2, 5);
+  run_to(25000);
+  CHECK(count_word(g_frames, KEY_MEMORY_2) == 50, "hold-mode recall %d", count_word(g_frames, KEY_MEMORY_2));
+
+  std::printf("store_memory unchanged in tap mode\n");
+  b = fresh();
+  b->assume_base_mode(true);
+  b->store_memory(4);
+  run_to(10000);
+  CHECK(count_word(g_frames, KEY_MEMORY_STORE) == 50 && count_word(g_frames, KEY_MEMORY_4) == 20, "store in tap mode");
+}
+
+static void test_tap_estimates() {
+  std::printf("tap flat: estimates unreliable and pending, no re-zero, confirm_flat\n");
+  auto *b = fresh_tracked();
+  b->restore_estimate(MOTOR_HEAD, 0.5f, true);
+  b->assume_base_mode(true);
+  b->flat(45);
+  run_to(500);
+  auto e = b->get_estimate(MOTOR_HEAD);
+  CHECK(!e.valid && near(e.position, 0.5f) && e.direction == -1, "head during tap flat %.3f valid %d dir %d",
+        e.position, e.valid, e.direction);
+  CHECK(b->flat_pending(), "flat not pending");
+  run_to(70000);
+  b->loop();
+  e = b->get_estimate(MOTOR_HEAD);
+  CHECK(!e.valid && near(e.position, 0.5f), "tap flat re-zeroed by time: %.3f valid %d", e.position, e.valid);
+  CHECK(b->flat_pending() && e.direction == -1, "pending cleared by time");
+  CHECK(!b->estimates_valid(), "valid after a tap flat");
+  CHECK(b->runs.empty(), "run reports for a tap flat: %zu", b->runs.size());
+  b->confirm_flat();
+  for (int m = 0; m < MOTOR_COUNT; m++) {
+    e = b->get_estimate(static_cast<Motor>(m));
+    CHECK(e.position == 0.0f && e.valid && e.direction == 0, "motor %d after confirm_flat %.3f valid %d dir %d", m,
+          e.position, e.valid, e.direction);
+  }
+  CHECK(!b->flat_pending(), "pending after confirm_flat");
+
+  std::printf("stop, a move or the link clear flat_pending\n");
+  b = fresh_tracked();
+  b->assume_base_mode(true);
+  b->flat(45);
+  run_to(300);
+  b->stop();
+  CHECK(!b->flat_pending() && !b->estimates_valid(), "stop: pending %d", b->flat_pending());
+  b->flat(45);
+  run_to(3000);
+  CHECK(b->flat_pending(), "pending");
+  b->move("feet", true, 500);
+  CHECK(!b->flat_pending(), "move did not clear pending");
+  run_to(5000);
+  b->flat(45);
+  run_to(6000);
+  b->drop_link();
+  CHECK(!b->flat_pending(), "link loss did not clear pending");
+
+  std::printf("tap recall: estimates unreliable\n");
+  b = fresh_tracked();
+  b->assume_base_mode(true);
+  b->recall_memory(2);
+  run_to(3000);
+  CHECK(!b->estimates_valid() && !b->flat_pending(), "recall in tap mode");
+
+  std::printf("set_estimates: partial fields, running motor left alone\n");
+  b = fresh_tracked();
+  b->restore_estimate(MOTOR_FEET, 0.2f, true);
+  float p1[MOTOR_COUNT] = {0.4f, -1.0f, -1.0f, 0.3f};  // head, feet, pillow, lumbar
+  b->set_estimates(p1, true);
+  CHECK(near(b->get_estimate(MOTOR_HEAD).position, 0.4f) && b->get_estimate(MOTOR_HEAD).valid, "head 0.4");
+  CHECK(near(b->get_estimate(MOTOR_FEET).position, 0.2f), "feet changed by -1");
+  CHECK(near(b->get_estimate(MOTOR_LUMBAR).position, 0.3f), "lumbar 0.3");
+  float p2[MOTOR_COUNT] = {0.9f, 0.9f, 0.9f, 0.9f};
+  b->set_estimates(p2, false);
+  CHECK(!b->get_estimate(MOTOR_PILLOW).valid && near(b->get_estimate(MOTOR_PILLOW).position, 0.9f), "pillow unknown");
+  b->move("head", true, 5000);
+  run_to(1000);
+  float p3[MOTOR_COUNT] = {0.0f, 0.5f, -1.0f, -1.0f};
+  b->set_estimates(p3, true);
+  e = b->get_estimate(MOTOR_HEAD);
+  CHECK(!e.valid && e.direction == 1, "running head overwritten: %.3f valid %d", e.position, e.valid);
+  CHECK(near(b->get_estimate(MOTOR_FEET).position, 0.5f) && b->get_estimate(MOTOR_FEET).valid, "idle feet not set");
+
+  std::printf("invalidate_estimates keeps positions\n");
+  b = fresh_tracked();
+  b->restore_estimate(MOTOR_HEAD, 0.25f, true);
+  b->invalidate_estimates();
+  e = b->get_estimate(MOTOR_HEAD);
+  CHECK(!e.valid && near(e.position, 0.25f), "invalidate %.3f %d", e.position, e.valid);
+  CHECK(!b->estimates_valid(), "valid after invalidate");
+}
+
+static void test_base_mode() {
+  std::printf("set_base_mode(tap): mode word for 6.5 s, then release; flag after the acknowledgement\n");
+  auto *b = fresh_tracked();
+  run_to(1000);
+  CHECK(b->set_base_mode(true), "set_base_mode refused");
+  for (int t = 1500; t <= 9000; t += 500) {
+    run_to(t);
+    if (t >= 6000 && t <= 7500)
+      b->notify(t % 1000 == 0 ? STATUS_LIGHT_MASK : 0);  // the base flashes its light
+    b->loop();
+    if (t < 7500)
+      CHECK(!b->tap_mode(), "flag set before the hold ended (t=%d)", t);
+  }
+  check_press(g_frames, 1000, KEY_MODE_TAP, 65, "mode tap");
+  CHECK(b->tap_mode(), "flag not set after an acknowledged switch");
+  CHECK(!b->estimates_valid(), "estimates still reliable after a mode switch");
+  CHECK(b->runs.empty(), "run reports for a mode switch");
+  for (auto &f : g_frames)
+    CHECK(!has_motor_and_other(f), "mixed word 0x%08x", f.word());
+
+  std::printf("the flag survives a reboot (NVS)\n");
+  auto *r = fresh(100, true, false);
+  CHECK(r->tap_mode(), "tap flag not restored");
+
+  std::printf("configured initial mode when nothing is stored\n");
+  fake_nvs().clear();
+  auto *c = new TestBed();
+  c->set_initial_tap_mode(true);
+  c->setup();
+  CHECK(c->tap_mode(), "initial tap ignored");
+
+  std::printf("set_base_mode(hold): Flat+Store word, Flat bit not counted as motion\n");
+  b = fresh_tracked();
+  b->assume_base_mode(true);
+  b->restore_estimate(MOTOR_HEAD, 0.5f, true);
+  b->set_base_mode(false);
+  for (int t = 500; t <= 8000; t += 500) {
+    run_to(t);
+    if (t >= 5000 && t <= 6000)
+      b->notify(t % 1000 == 0 ? STATUS_LIGHT_MASK : 0);
+    b->loop();
+  }
+  check_press(g_frames, 0, KEY_MODE_HOLD, 65, "mode hold");
+  CHECK(!b->tap_mode(), "hold flag not set");
+  auto e = b->get_estimate(MOTOR_HEAD);
+  CHECK(near(e.position, 0.5f) && e.direction == 0 && !e.valid, "mode hold moved the estimate %.3f", e.position);
+  CHECK(b->last_flat_ms == 0, "mode hold counted as a Flat");
+
+  std::printf("no acknowledgement: flag unchanged\n");
+  b = fresh();
+  b->set_base_mode(true);
+  for (int t = 500; t <= 8000; t += 500) {
+    run_to(t);
+    b->notify(0);
+    b->loop();
+  }
+  CHECK(!b->tap_mode(), "flag set without an acknowledgement");
+
+  std::printf("stop pre-empts a mode switch: flag unchanged\n");
+  b = fresh();
+  b->set_base_mode(true);
+  run_to(3000);
+  b->notify(STATUS_LIGHT_MASK);
+  b->notify(0);
+  b->notify(STATUS_LIGHT_MASK);
+  b->stop();
+  for (int t = 3500; t <= 9000; t += 500) {
+    run_to(t);
+    b->loop();
+  }
+  CHECK(!b->tap_mode(), "flag set after an interrupted switch");
+  CHECK(count_word(g_frames, KEY_CU170_STOP) == 1, "stop key");
+  // Afterwards light reports count as the light again.
+  b->notify(STATUS_LIGHT_MASK);
+  CHECK(b->light_state() == 1, "light state after the switch %d", b->light_state());
+
+  std::printf("massage taps never form the tap-mode combo\n");
+  b = fresh();
+  b->massage("head_down");
+  run_to(200);
+  b->massage("foot_down");
+  run_to(2000);
+  for (auto &f : g_frames)
+    CHECK(f.word() != KEY_MODE_TAP, "mode combo sent by massage taps");
+}
+
+static void test_move_retime() {
+  std::printf("move_retime: shorten\n");
+  auto *b = fresh();
+  b->move("head", true, 10000);
+  run_to(2050);
+  CHECK(b->move_retime("head", 5000), "retime refused");
+  run_to(12000);
+  int64_t last = 0;
+  for (auto &f : g_frames)
+    if (f.word() == KEY_HEAD_UP)
+      last = f.t_ms;
+  CHECK(last == 4900, "shortened: last head frame %lld", (long long) last);
+
+  std::printf("move_retime: lengthen\n");
+  b = fresh();
+  b->move("feet", false, 3000);
+  run_to(1050);
+  b->move_retime("feet", 6000);
+  run_to(9000);
+  last = 0;
+  for (auto &f : g_frames)
+    if (f.word() == KEY_FEET_DOWN)
+      last = f.t_ms;
+  CHECK(last == 5900, "lengthened: last feet frame %lld", (long long) last);
+
+  std::printf("move_retime: already past drops the key now\n");
+  b = fresh();
+  b->move("head", true, 10000);
+  run_to(4050);
+  b->move_retime("head", 2000);
+  run_to(8000);
+  last = 0;
+  for (auto &f : g_frames)
+    if (f.word() == KEY_HEAD_UP)
+      last = f.t_ms;
+  CHECK(last == 4000, "past: last head frame %lld", (long long) last);
+  b->loop();
+  CHECK(b->runs.size() == 1 && b->runs[0].ms == 4050 && b->runs[0].cause == "deadline", "past: run report");
+
+  std::printf("move_retime: not held, other motor, max_hold cap\n");
+  b = fresh();
+  CHECK(!b->move_retime("head", 1000), "retime of an idle motor accepted");
+  b->move("lumbar", true, 2000);
+  CHECK(!b->move_retime("head", 1000), "retime of another motor accepted");
+  CHECK(!b->move_retime("wing", 1000), "unknown motor accepted");
+  run_to(500);
+  b->move_retime("lumbar", 120000);
+  run_to(70000);
+  last = 0;
+  for (auto &f : g_frames)
+    if (f.word() == KEY_LUMBAR_UP)
+      last = f.t_ms;
+  CHECK(last == 59900, "capped: last lumbar frame %lld", (long long) last);
+
+  std::printf("move_retime before the first frame (reversal gap)\n");
+  b = fresh();
+  b->move("head", true, 2000);
+  run_to(550);
+  b->move("head", false, 5000);
+  b->move_retime("head", 1000);
+  run_to(5000);
+  int downs = count_word(g_frames, KEY_HEAD_DOWN);
+  CHECK(downs == 10, "down frames %d", downs);
+}
+
+static void test_run_reports() {
+  std::printf("run reports: deadline, stop_motor, stop, preempt, link, none for Flat\n");
+  auto *b = fresh();
+  b->move("head", true, 1000);
+  run_to(3000);
+  b->loop();
+  CHECK(b->runs.size() == 1, "reports %zu", b->runs.size());
+  if (b->runs.size() == 1) {
+    auto &r = b->runs[0];
+    CHECK(r.motor == "head" && r.dir == "up" && r.ms == 1000 && r.cause == "deadline", "%s %s %u %s",
+          r.motor.c_str(), r.dir.c_str(), r.ms, r.cause.c_str());
+  }
+  b->runs.clear();
+  b->move("feet", false, 5000);
+  b->move("lumbar", true, 5000);
+  run_to(4050);
+  b->stop_motor("feet");
+  run_to(5550);
+  b->stop();
+  run_to(7000);
+  b->loop();
+  CHECK(b->runs.size() == 2, "reports %zu", b->runs.size());
+  if (b->runs.size() == 2) {
+    CHECK(b->runs[0].motor == "feet" && b->runs[0].dir == "down" && b->runs[0].ms == 1050 &&
+              b->runs[0].cause == "stop_motor",
+          "feet %u %s", b->runs[0].ms, b->runs[0].cause.c_str());
+    CHECK(b->runs[1].motor == "lumbar" && b->runs[1].ms == 2550 && b->runs[1].cause == "stop", "lumbar %u %s",
+          b->runs[1].ms, b->runs[1].cause.c_str());
+  }
+  b->runs.clear();
+  b->move("pillow", true, 5000);
+  run_to(8050);
+  b->recall_memory(1, 2);
+  run_to(12000);
+  b->loop();
+  CHECK(b->runs.size() == 1 && b->runs[0].motor == "pillow" && b->runs[0].ms == 1050 &&
+            b->runs[0].cause == "preempt",
+        "preempt report");
+  b->runs.clear();
+  b->move("head", false, 5000);
+  run_to(12000 + 3050);  // last frame at 15000; the drop at 15050 comes before the watchdog
+  b->drop_link();
+  b->loop();
+  CHECK(b->runs.size() == 1 && b->runs[0].ms == 3050 && b->runs[0].cause == "link",
+        "link report %u %s", b->runs.empty() ? 0 : b->runs[0].ms, b->runs.empty() ? "" : b->runs[0].cause.c_str());
+
+  b = fresh();
+  b->move("head", true, 2000);
+  run_to(1050);
+  b->move("head", false, 1000);  // reversal: the up run is pre-empted
+  run_to(5000);
+  b->loop();
+  CHECK(b->runs.size() == 2 && b->runs[0].dir == "up" && b->runs[0].cause == "preempt" && b->runs[1].dir == "down" &&
+            b->runs[1].ms == 1000 && b->runs[1].cause == "deadline",
+        "reversal reports %zu", b->runs.size());
+
+  b = fresh();
+  b->flat_hold(5);
+  run_to(8000);
+  b->loop();
+  CHECK(b->runs.empty(), "reports for a held Flat: %zu", b->runs.size());
+
+  b = fresh();
+  b->move("head", true, 1000);
+  b->move("feet", true, 1000);
+  run_to(3000);
+  b->loop();
+  CHECK(b->runs.size() == 2, "two motors, two reports: %zu", b->runs.size());
+}
+
 int main(int argc, char **argv) {
   g_verbose = argc > 1 && std::string(argv[1]) == "-v";
   test_single_move();
@@ -941,6 +1341,11 @@ int main(int argc, char **argv) {
   test_status_request();
   test_light_set();
   test_estimates();
+  test_tap_flat_and_recall();
+  test_tap_estimates();
+  test_base_mode();
+  test_move_retime();
+  test_run_reports();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   if (g_failures && g_verbose)
     dump();

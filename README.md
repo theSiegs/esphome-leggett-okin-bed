@@ -76,6 +76,56 @@ Memory store matches the integration's `program_memory`: STORE held 5 s (50
 frames), then the slot key held 2 s (20 frames) with no zero frame between the
 two stages, then the four-frame release. Not hardware-tested yet.
 
+### Base modes: hold and tap
+
+A CU170 has two preset modes, switched on the base itself and kept across power
+cuts:
+
+- **Hold mode** (factory): Flat and memory presets move only while their key
+  keeps arriving. The ESP32 holds Flat for `flat_default_s` (45 s) and a recall
+  for `memory_hold_s` (40 s), as described above.
+- **Tap mode** (press-and-release): a ~1 s press of Flat or a memory key (1-4,
+  3 = Snore) runs the preset **to completion** on the base. The ESP32 presses
+  the key for `tap_press` (1 s) and releases. The motor keys (head, feet,
+  pillow, lumbar) stay hold-to-run in both modes, so `move`, the covers and
+  `stop_motor` work the same. The CU170 stop key interrupts a running preset.
+
+Switch with the `set_base_mode` action (`mode: tap` or `hold`): it holds the
+base's mode key for 6.5 s (tap: `0x01800000`, massage head-down + foot-down;
+hold: `0x08010000`, Flat + Store) and releases. The base beeps and, from about
+5 s into the hold, flashes its under-bed light; the flashes show up in its
+status reports. The component changes its mode flag ("Bed N tap mode") only if
+the hold ran to the end **and** the flashes were seen; otherwise it logs a
+warning and leaves the flag. 6.0 s was not always enough on real bases.
+`assume_base_mode` sets the flag without sending anything (for a base already
+switched, or after a factory reset). The flag is stored in flash and restored
+at boot; `base_mode` (substitution, default `hold`) is only the value before
+anything was stored.
+
+Massage taps are single frames and are never combined, so they cannot form the
+tap-mode combo by accident. Keep it that way.
+
+**Safety change in tap mode:** in hold mode nothing moves once frames stop
+(link loss, ESP32 reboot). In tap mode a started Flat or preset finishes on
+its own even if the ESP32 or Home Assistant dies. It is bounded (a preset ends
+at its target, at most ~36 s), and the stop key and the handset still
+interrupt it.
+
+The press is never longer than `tap_press`, so it cannot reach a long-press
+function of the base. The one exception is the fallback **`flat_hold`** (and
+the "Bed N flat (long hold)" button): it holds Flat for `flat_default_s`
+whatever the mode, which works in both modes (in tap mode the first second
+starts Flat and the rest of the hold is harmless).
+
+"Bed N active" still means "frames on the wire": in tap mode it turns off
+~1.5 s after a Flat or recall press while the base keeps moving. Do not use it
+as "the bed has stopped"; the Home Assistant side uses the bed plug's power.
+
+Power note: the ESP32 itself may be powered from a USB port on one of the
+bases. Power-cycling that base's outlet then reboots the controller too; the
+mode flag, bonds and estimates come back from flash, and anything that was
+streaming stops (in hold mode the motors stop at the CU170 watchdog).
+
 Safety:
 
 - The frame stream and every deadline live in an `esp_timer` callback, not in
@@ -191,10 +241,18 @@ is 1 or 2:
 | `move` | bed, motor (`head`, `feet`, `pillow`, `lumbar`), direction (`up`, `down`), duration_ms | Hold one motor key for duration_ms (max 60000), then release. Concurrent moves of different motors combine. |
 | `stop_motor` | bed, motor | Release one motor; others keep moving |
 | `stop` | bed | CU170 stop + release, everything |
-| `flat` | bed | Hold Flat 45 s |
-| `flat_for` | bed, duration_s | Hold Flat duration_s (max 60) |
-| `recall_memory` | bed, slot 1-4 | Hold the memory key for `memory_hold_s` (40 s), then release (3 = Snore) |
-| `recall_memory_for` | bed, slot 1-4, hold_s | The same with an explicit hold, 1-60 s (0 = `memory_hold_s`) |
+| `flat` | bed | Hold mode: hold Flat 45 s. Tap mode: a 1 s press (the base finishes Flat) |
+| `flat_for` | bed, duration_s | Hold mode: hold Flat duration_s (max 60). Tap mode: the same 1 s press |
+| `flat_hold` | bed, duration_s | Hold Flat duration_s (0 = 45 s) in either mode (fallback) |
+| `recall_memory` | bed, slot 1-4 | Hold mode: hold the memory key for `memory_hold_s` (40 s), then release (3 = Snore). Tap mode: a 1 s press |
+| `recall_memory_for` | bed, slot 1-4, hold_s | The same with an explicit hold, 1-60 s (0 = `memory_hold_s`); ignored in tap mode |
+| `set_base_mode` | bed, mode (`tap`, `hold`) | Hold the base's mode key 6.5 s; the flag follows if the base acknowledged it |
+| `assume_base_mode` | bed, mode | Set the mode flag only |
+| `set_estimates` | bed, head, feet, lumbar, pillow (0-100, -1 = leave), valid | Overwrite the estimates (HA mirror); running motors are left alone |
+| `confirm_flat` | bed | Every estimate 0 and reliable (HA saw a tap Flat finish) |
+| `invalidate_estimates` | bed | Every estimate unreliable (HA saw handset/app use) |
+| `move_retime` | bed, motor, total_ms | A running move ends total_ms after its first frame (now, if that is past) |
+| `hold_key` | bed, key (decimal), duration_ms | Diagnostic: hold any key word, then release |
 | `store_memory` | bed, slot 1, 2, 4 | Save the current position into the slot |
 | `light_toggle` | bed | Toggle the under-bed light |
 | `light_set` | bed, on (bool) | Light on or off: toggles only if the reported state differs; asks the base first if nothing was reported yet |
@@ -232,6 +290,31 @@ Not provided, on purpose:
   `leggett_sleep_timer` / `leggett_alarm_timer` frames come from the app and are
   not hardware-verified on the CU170, and an expiring sleep timer moves the bed
   on its own. Only the indicators are exposed.
+
+### Contract with Home Assistant (tap mode)
+
+Only Home Assistant sees the bed plug's power, so it owns the tracked
+positions and the covers mirror it:
+
+1. HA starts a Flat or preset through the actions or buttons; in tap mode the
+   ESP32 presses the key.
+2. HA watches the plug: motion, then idle again (or no motion at all), with a
+   timeout. On success it calls `confirm_flat` (Flat) or `set_estimates` with
+   the stored favourite's positions (recall); on failure the estimates stay
+   unreliable.
+3. HA moves motors with `move` (hold-to-run), reads the actual run time from the
+   `esphome.bed_run` event (`bed`, `motor`, `dir`, `ms`, `cause`: `deadline`,
+   `stop_motor`, `stop`, `preempt` or `link`), may shorten or lengthen a long
+   move with `move_retime` once the plug shows whether the bed is occupied, and
+   pushes its positions with `set_estimates`.
+4. Motor power that nothing commanded (handset, app, the base's sleep timer)
+   makes HA call `invalidate_estimates`.
+
+A tap Flat marks every estimate unreliable at its first frame and the covers
+show "closing" until HA confirms it (`confirm_flat`/`set_estimates`) or a stop,
+a move or a link loss ends that; there is no time-based re-zero in tap mode.
+A tap recall marks the estimates unreliable as before. `esphome.bed_run` is
+fired for every closed run of a motor key, not for Flat.
 
 **The covers are estimates.** The base reports no position. The engine times
 every run of each motor from the frames it actually sends, with the measured
@@ -272,10 +355,13 @@ estimate. Positions and reliability are saved and restored across reboots.
 | `gap_warning` | `150ms` | log gaps longer than this |
 | `log_frames` | `false` | log every frame |
 | `max_frame_gap`, `late_frames` | | sensors |
-| `memory_hold` | `40s` | how long `recall_memory` holds the memory key (1-60 s) |
-| `flat_reset_min` | `45s` | a Flat at least this long resets every estimate to 0 |
-| `bonded`, `encrypted`, `light`, `alarm`, `sleep_timer`, `active`, `estimates_valid` | | binary sensors |
-| `on_flat_complete` | | trigger, `duration_ms` |
+| `memory_hold` | `40s` | how long `recall_memory` holds the memory key (1-60 s), hold mode |
+| `flat_reset_min` | `45s` | a held Flat at least this long resets every estimate to 0 (not in tap mode) |
+| `base_mode` | `hold` | `hold` or `tap`: mode flag before anything is stored in flash |
+| `tap_press` | `1000ms` | tap mode: Flat/memory press length (200-2000 ms) |
+| `bonded`, `encrypted`, `light`, `alarm`, `sleep_timer`, `active`, `estimates_valid`, `tap_mode` | | binary sensors |
+| `on_flat_complete` | | trigger, `duration_ms` (held Flat only) |
+| `on_run_complete` | | trigger: `motor`, `dir`, `ms`, `cause` per closed motor-key run |
 | `on_holds_cleared` | | trigger: stop/flat/recall/store/link loss dropped motor holds |
 
 Cover platform `leggett_bed`: `leggett_bed_id`, `motor` (`head`, `feet`,
@@ -293,7 +379,12 @@ massage tap (words, both frame formats, timing, never mixed with motors), the
 status request on subscribe, `light_set` (reported off then on, in-flight,
 unconfirmed and not-yet-reported states), the position estimates (move, stop,
 stop_motor, reversal, clamping, Flat, recall, link loss), the active flag, link
-loss, both frame formats and the 50 ms cadence. It needs a host C++ compiler
+loss, both frame formats and the 50 ms cadence; and for tap mode: Flat and
+recall presses whatever the duration asked, `tap_press`, `flat_hold`, no
+re-zero and `flat_pending` after a tap Flat, `confirm_flat`, `set_estimates`
+(partial, running motor), `invalidate_estimates`, `set_base_mode` (frames,
+acknowledgement, pre-emption, the flag in flash), `move_retime` (shorten,
+lengthen, past, idle, cap) and the run reports with their causes. It needs a host C++ compiler
 (`g++`, or set `CXX`; `zig c++` from the `ziglang` package works).
 
 ## Protocol source

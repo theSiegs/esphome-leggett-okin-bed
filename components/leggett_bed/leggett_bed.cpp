@@ -389,6 +389,22 @@ void LeggettBed::gap_event_handler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_
 }
 
 void LeggettBed::handle_status_notify_(const uint8_t *data, uint16_t len) {
+  // Diagnostic: log the raw notification whenever its bytes change, to learn what the
+  // ten trailing bytes carry (e.g. motor or limit state during a move or Flat).
+  if (len <= sizeof(this->last_notify_) &&
+      (len != this->last_notify_len_ || memcmp(data, this->last_notify_, len) != 0)) {
+    char hex[3 * sizeof(this->last_notify_) + 1];
+    size_t p = 0;
+    for (uint16_t i = 0; i < len; i++)
+      p += snprintf(hex + p, sizeof(hex) - p, "%02X%s", data[i], i + 1 < len ? " " : "");
+    ESP_LOGD(TAG, "[bed %u] Notify (%u B, %" PRIu32 " same before): %s", this->bed_number_, len,
+             this->notify_repeats_, hex);
+    memcpy(this->last_notify_, data, len);
+    this->last_notify_len_ = len;
+    this->notify_repeats_ = 0;
+  } else {
+    this->notify_repeats_++;
+  }
   // CU170 receipt: 09 0B, the status mask twice (big-endian), ten trailing bytes.
   if (len != 20 || data[0] != 0x09 || data[1] != 0x0B || memcmp(data + 2, data + 6, 4) != 0)
     return;

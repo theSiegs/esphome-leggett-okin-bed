@@ -284,6 +284,10 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   std::atomic<bool> link_ready_{false};
   uint16_t write_handle_{0};
   uint16_t status_handle_{0};
+  // Diagnostic raw-notification log (only on change).
+  uint8_t last_notify_[32]{};
+  uint16_t last_notify_len_{0};
+  uint32_t notify_repeats_{0};
   uint16_t conn_id_{0};
   esp_gatt_if_t gattc_if_{ESP_GATT_IF_NONE};
   bool plain_frames_{true};

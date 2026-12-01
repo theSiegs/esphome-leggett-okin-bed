@@ -169,6 +169,11 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   void stop();
   /// Hold FLAT for duration_s (capped at max_hold), then release.
   bool flat(uint32_t duration_s);
+  /// Diagnostic: hold an arbitrary key word for duration_ms (capped at
+  /// max_hold), then release. Used to try base-level combos such as the
+  /// press-and-hold / press-and-release mode switches. Marks every estimate
+  /// unreliable, since the effect of an arbitrary word is unknown.
+  bool hold_key(uint32_t word, uint32_t duration_ms);
   /// Hold the memory key for memory_hold (CU170 boxes in hold-required preset
   /// mode drive toward the stored position only while it is held), then
   /// release. Slot 3 is Snore. Pre-empted by stop, a move or another program.

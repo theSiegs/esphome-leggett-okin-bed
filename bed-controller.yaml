@@ -112,6 +112,18 @@ api:
         - lambda: |-
             auto *b = leggett_bed::LeggettBed::get(bed);
             if (b != nullptr) b->flat(duration_s > 0 ? uint32_t(duration_s) : ${flat_default_s});
+    # hold_key(bed, key, duration_ms): DIAGNOSTIC. Hold an arbitrary CU170 key
+    # word (decimal int) for duration_ms (max 60 s), then release. For trying
+    # base-level combos (e.g. the press-and-hold / press-and-release mode switch).
+    - action: hold_key
+      variables:
+        bed: int
+        key: int
+        duration_ms: int
+      then:
+        - lambda: |-
+            auto *b = leggett_bed::LeggettBed::get(bed);
+            if (b != nullptr) b->hold_key(uint32_t(key), duration_ms > 0 ? uint32_t(duration_ms) : 0u);
     # recall_memory(bed, slot 1-4; 3 is the factory Snore position): holds the
     # memory key for memory_hold_s (40 s), then releases. Returns at once; the
     # "Bed N active" sensor is on while the hold runs. stop pre-empts it.

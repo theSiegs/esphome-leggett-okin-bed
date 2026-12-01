@@ -600,6 +600,28 @@ bool LeggettBed::flat(uint32_t duration_s) {
   return this->run_program_(p);
 }
 
+bool LeggettBed::hold_key(uint32_t word, uint32_t duration_ms) {
+  if (word == 0) {
+    ESP_LOGW(TAG, "[bed %u] hold_key: word must not be 0", this->bed_number_);
+    return false;
+  }
+  if (!this->check_can_command_("hold_key"))
+    return false;
+  uint32_t ms = duration_ms;
+  if (ms == 0 || ms > this->max_hold_ms_)
+    ms = this->max_hold_ms_;
+  // Run it as a recall-type program: exclusive, released afterwards, and the
+  // estimates become unreliable (the base may move in ways we cannot track).
+  Program p;
+  p.kind = ProgramKind::RECALL;
+  p.steps[0].word = word;
+  p.steps[0].duration_us = ms * 1000;
+  p.step_count = 1;
+  p.release_after = true;
+  ESP_LOGI(TAG, "[bed %u] Hold key 0x%08" PRIX32 " for %" PRIu32 " ms", this->bed_number_, word, ms);
+  return this->run_program_(p);
+}
+
 static uint32_t memory_key(int slot) {
   switch (slot) {
     case 1:

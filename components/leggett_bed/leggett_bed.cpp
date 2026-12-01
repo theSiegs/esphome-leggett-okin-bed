@@ -633,7 +633,10 @@ void LeggettBed::stop_motor(Motor motor) {
     if (this->held_[motor].key == 0)
       return;
     this->held_[motor] = HeldKey{};
-    this->end_cause_[motor] = CAUSE_STOP_MOTOR;
+    // Only an open run has an end to label: a key dropped before its first
+    // frame must not leave its cause behind for this motor's next run.
+    if (this->run_dir_[motor] != 0)
+      this->end_cause_[motor] = CAUSE_STOP_MOTOR;
   }
   ESP_LOGD(TAG, "[bed %u] Stop %s", this->bed_number_, MOTOR_NAMES[motor]);
   this->kick_();
@@ -642,16 +645,16 @@ void LeggettBed::stop_motor(Motor motor) {
 void LeggettBed::stop() {
   ESP_LOGI(TAG, "[bed %u] Stop all", this->bed_number_);
   bool ready = this->link_ready_.load();
-  {
-    std::lock_guard<std::mutex> guard(this->lock_);
-    for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
-      if (this->held_[m].key != 0 || this->run_dir_[m] != 0)
-        this->end_cause_[m] = CAUSE_STOP;
-    }
-  }
+  // The cause is set in the same critical section that drops the keys, and only
+  // for runs that are open: a key that never reached the wire has no run to
+  // label, and its cause would otherwise stick to this motor's next run.
   if (!ready) {
     {
       std::lock_guard<std::mutex> guard(this->lock_);
+      for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
+        if (this->run_dir_[m] != 0)
+          this->end_cause_[m] = CAUSE_STOP;
+      }
       this->clear_all_locked_();
     }
     // Outside the lock: the callback reaches stop_motor() through the covers.
@@ -661,6 +664,10 @@ void LeggettBed::stop() {
   {
     std::lock_guard<std::mutex> guard(this->lock_);
     int64_t now = esp_timer_get_time();
+    for (uint8_t m = 0; m < MOTOR_COUNT; m++) {
+      if (this->run_dir_[m] != 0)
+        this->end_cause_[m] = CAUSE_STOP;
+    }
     this->clear_all_locked_();
     if (this->use_stop_key_) {
       // CU170 stop interrupts latched recalls and the store sequence (#368).

@@ -1315,6 +1315,45 @@ static void test_run_reports() {
   run_to(3000);
   b->loop();
   CHECK(b->runs.size() == 2, "two motors, two reports: %zu", b->runs.size());
+
+  // A key dropped before its first frame has no run: its stop cause must not
+  // stick to that motor's next run.
+  std::printf("run reports: no stale cause from a key that never reached the wire\n");
+  b = fresh();
+  b->move("head", true, 5000);
+  run_to(1050);
+  b->stop();                     // stop key, then the blocking release burst
+  b->move("head", true, 1000);   // waits behind the release: no frame yet
+  b->stop_motor("head");         // dropped before its first frame
+  run_to(3000);
+  b->loop();
+  CHECK(b->runs.size() == 1 && b->runs[0].cause == "stop", "only the stopped run is reported: %zu", b->runs.size());
+  CHECK(count_word(g_frames, KEY_HEAD_UP) == 11, "the dropped move sent no frame: %d",
+        count_word(g_frames, KEY_HEAD_UP));
+  b->runs.clear();
+  b->move("head", true, 5000);
+  run_to(4050);
+  b->recall_memory(1, 2);        // pre-empts the head run
+  run_to(8000);
+  b->loop();
+  CHECK(b->runs.size() == 1 && b->runs[0].motor == "head" && b->runs[0].ms == 1050 && b->runs[0].cause == "preempt",
+        "after a dropped stop_motor: %s", b->runs.empty() ? "none" : b->runs[0].cause.c_str());
+
+  b = fresh();
+  b->move("feet", true, 5000);
+  run_to(1050);
+  b->stop();
+  b->move("feet", true, 1000);   // waits behind the release
+  b->stop();                     // dropped before its first frame
+  run_to(3000);
+  b->loop();
+  b->runs.clear();
+  b->move("feet", true, 5000);
+  run_to(6050);
+  b->drop_link();
+  b->loop();
+  CHECK(b->runs.size() == 1 && b->runs[0].motor == "feet" && b->runs[0].cause == "link", "after a dropped stop: %s",
+        b->runs.empty() ? "none" : b->runs[0].cause.c_str());
 }
 
 int main(int argc, char **argv) {

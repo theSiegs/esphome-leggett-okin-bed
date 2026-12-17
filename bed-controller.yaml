@@ -1,11 +1,11 @@
 # Direct Bluetooth controller for two Leggett & Platt bases (CU170 receiver).
 # The ESP32 generates the held-key frame stream itself; Home Assistant only
 # sends high-level commands. See README.md.
+# https://github.com/theSiegs/esphome-leggett-okin-bed
 
 substitutions:
   name: bed-controller
   friendly_name: Bed controller
-  board: esp32dev
 
   # Frame cadence. The CU170 stops a motor ~217 ms after the last frame.
   refresh_interval: 100ms
@@ -46,6 +46,8 @@ esphome:
   friendly_name: ${friendly_name}
 
 esp32:
+  # Set the board here, not through a substitution: the ESPHome Device Builder
+  # checks the chip before it resolves substitutions.
   board: esp32dev
   variant: esp32
   framework:
@@ -260,7 +262,7 @@ api:
             auto *b = leggett_bed::LeggettBed::get(bed);
             if (b != nullptr) b->light_toggle();
     # light_set(bed, on): switch the under-bed light on or off. Toggles only when
-    # the base's reported state differs; refused while the state is unknown.
+    # the base's reported state differs; asks the base first if it has not reported yet.
     - action: light_set
       variables:
         bed: int

@@ -1,13 +1,10 @@
-# Tap mode, plug-power feedback and re-zero on demand (design, not built)
+# Tap mode, plug-power feedback and re-zero on demand (design notes)
 
 Status: implemented in v1.3 (2026-12-01); the HA side follows the separate
 plan. Deviations from the design below are listed in section 9. The
 Home Assistant (HA) side is planned in a separate, local document; this file
 covers the firmware and the shared contract, using generic names
 (`<dev>` = the ESPHome device slug, bed 1 / bed 2).
-
-Prerequisite: the working tree has uncommitted changes (the diagnostic
-`hold_key` action). Commit them, or set them aside, before this work starts.
 
 ## 1. What changed in our understanding
 

@@ -378,7 +378,6 @@ class LeggettBed : public Component, public ble_client::BLEClientNode {
   bool encrypted_{false};
   bool encrypting_with_stored_keys_{false};
   uint32_t pair_requested_until_{0};
-  bool pair_after_remove_{false};
 
   // engine state (guarded by lock_)
   std::mutex lock_;

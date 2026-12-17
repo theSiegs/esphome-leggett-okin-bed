@@ -1,8 +1,55 @@
-# bed-controller
+# esphome-leggett-okin-bed
 
-ESPHome firmware that turns an ESP32 into a direct Bluetooth controller for two
-Leggett & Platt adjustable bases with a DewertOkin CU170 receiver (the
-"Prodigy CE / Prodigy 4" app profile, Okin 32-bit N-frames).
+ESPHome firmware that turns an ESP32 into a direct Bluetooth controller for one
+or two Leggett & Platt adjustable bases with a DewertOkin CU170 receiver (the
+"Prodigy CE / Prodigy 4" app profile, Okin 32-bit N-frames), for Home
+Assistant.
+
+Smooth motor moves without Bluetooth proxies, Flat and memory presets, the
+under-bed light, massage, position estimates as covers, and the base's
+hold/tap preset modes. Every hold has a deadline on the ESP32 itself, so a
+Wi-Fi or Home Assistant outage cannot keep a motor running.
+
+Not affiliated with Leggett & Platt or DewertOkin. Use at your own risk: this
+moves furniture people lie on. Keep the handset within reach.
+
+## Contents
+
+- [Hardware](#hardware)
+- [Why](#why)
+- [Architecture](#architecture)
+- [Setup](#setup)
+- [Home Assistant interface](#home-assistant-interface)
+- [Configuration reference](#configuration-reference-leggett_bed)
+- [Troubleshooting](#troubleshooting)
+- [Limitations](#limitations)
+- [Tests](#tests)
+- [Protocol source](#protocol-source)
+- [Licence](#licence)
+
+## Hardware
+
+- **Bed base**: Leggett & Platt base with a DewertOkin **CU170** control box
+  that the "Prodigy CE" / "Prodigy 4" phone app (or the Home Assistant
+  [ha-adjustable-bed](https://github.com/kristofferR/ha-adjustable-bed)
+  integration's Leggett Okin / Prodigy CE profile) controls over Bluetooth.
+  A base advertises the Okin service `62741523-52f9-8864-b1ab-3b3a8d65950b`.
+  Other Okin boxes may share the frame format but are untested; check the key
+  words in `components/leggett_bed/leggett_bed.h` against your profile first.
+- **Controller**: any ESP32 with Bluetooth LE that ESPHome supports with the
+  ESP-IDF framework (classic ESP32 such as an `esp32dev` board, or ESP32-S3,
+  C3, C6). Developed on a classic ESP32 DevKit; one ESP32 drives two bases.
+- **Power**: a USB power supply, or a USB port on one of the bases. If it
+  hangs off a base, power-cycling that base's outlet reboots the ESP32 too
+  (harmless, see the power note below).
+- **Placement**: within Bluetooth range of both control boxes, usually under
+  or next to the bed. Check the "Bed N RSSI" sensors; above about -85 dBm is
+  fine.
+- Optional, for the tap-mode contract below: a smart plug with power metering
+  on each bed's outlet, read by Home Assistant.
+
+No wiring to the bed: the ESP32 talks to the control box over Bluetooth only,
+like the phone app.
 
 ## Why
 
@@ -177,8 +224,21 @@ and the two base MAC addresses (`bed1_mac`, `bed2_mac`). The HA
 adjustable_bed integration shows them, as does a BLE scanner app.
 `secrets.yaml` is git-ignored.
 
-If your board is not an `esp32dev`, change the `board` substitution. Use a
-classic ESP32 or an ESP32-S3/C3/C6 with Bluetooth LE.
+If your board is not an `esp32dev`, change `board` (and `variant`) under
+`esp32:` in `bed-controller.yaml`. Use a classic ESP32 or an ESP32-S3/C3/C6
+with Bluetooth LE, with the ESP-IDF framework.
+
+**One bed only:** delete the `bed2` entry under `packages:` and the `bed2_mac`
+secret.
+
+**Using only the component** in your own ESPHome config: pull it from GitHub
+and copy `packages/bed.yaml` (or the parts you want) next to your config.
+
+```yaml
+external_components:
+  - source: github://theSiegs/esphome-leggett-okin-bed@main
+    components: [leggett_bed]
+```
 
 ### 2. Compile and flash
 
@@ -368,6 +428,41 @@ Cover platform `leggett_bed`: `leggett_bed_id`, `motor` (`head`, `feet`,
 `pillow`, `lumbar`), `up_duration`, `down_duration` (full travel), and
 `endstop_margin` (default `3s`), plus the usual cover options.
 
+## Troubleshooting
+
+| Symptom | What to check |
+|---|---|
+| `Okin write characteristic not found` | Not a CU170/Okin base, or the wrong MAC. Check the MAC with a BLE scanner app; the base advertises service `62741523-…`. |
+| "Bed N connected" stays off | Out of range (check RSSI), or something else holds the base's one connection: the HA adjustable_bed entry, a Bluetooth proxy, or the phone app. Disable or close them. |
+| `Not bonded. Power-cycle the base…` | First pairing not done yet: follow [First pairing](#4-first-pairing-once-per-bed). |
+| `Encryption failed … rejected the stored bond` | The base lost its bond (factory reset, paired elsewhere). Press **forget bond**, then pair again in the pairing window. |
+| `Pairing was refused` | The base was not in its pairing window. Power-cycle it, wait until the blue light flashes (~60-90 s), then press **pair now**. |
+| `Frame write failed … link not encrypted` | The link came up without encryption; check the bond as above. |
+| A motor stops and starts during a move | Look at "max frame gap" / "late frames" and the `Frame gap` warnings. Gaps over ~200 ms mean the ESP32 is too busy (other components, heavy logging) or the radio is crowded; move the ESP32 closer and leave `log_frames` off. |
+| A memory recall or Flat stops early (hold mode) | Raise `memory_hold_s` / `flat_default_s`, or switch the base to tap mode with `set_base_mode`. |
+| `set_base_mode` logs "did not acknowledge" | The base did not flash its light during the hold. Try again; if the base did beep and switch, use `assume_base_mode`. |
+| The covers are wrong | They are estimates (see above). Send a cover fully closed, or run Flat, to put them back at a known limit; handset and app use is not seen. |
+| Commands are ignored with "not encrypted" | `require_encryption` is on (default) and the link is not encrypted yet. Wait for "Ready for commands" in the log. |
+
+Logs: `esphome logs bed-controller.yaml`, or the device's log in the ESPHome
+Device Builder. Every command, refusal and decision is logged at INFO or WARN
+with a `[bed N]` prefix.
+
+## Limitations
+
+- No position feedback: the base reports none, so the covers are dead
+  reckoning from measured travel times. Measure your own (substitutions
+  `*_up_s`/`*_down_s`); the defaults are for one particular bed with someone
+  lying on it, and travel times differ with load.
+- Handset, phone app and the base's own sleep timer are not seen by the ESP32.
+- A base accepts one Bluetooth connection: while the ESP32 has it, the phone
+  app and the HA integration cannot connect (switch "Bed N Bluetooth link"
+  off to lend it).
+- Memory store and the alarm/sleep timer commands are not hardware-tested
+  (store) or not offered (timers).
+- Run on real beds with ESPHome 2026.10 on a classic ESP32; the config also
+  validates with ESPHome 2026.12.
+
 ## Tests
 
 `tests/host/run.sh` compiles the real engine (`leggett_bed.cpp`) on the host
@@ -393,3 +488,10 @@ The frame format, key words, timing and pairing behaviour come from the
 ha-adjustable-bed integration (Leggett Okin family, Prodigy CE profile:
 `profiles/okin_nframe.py`, `beds/leggett/okin.py`, `docs/beds/okin-nframe.md`)
 and measurements on real CU170 bases.
+
+Thanks to the ha-adjustable-bed authors for the protocol work; no code was
+copied from it.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
